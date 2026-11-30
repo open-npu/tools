@@ -616,6 +616,24 @@ def analyze_model(
         if d.op_type == OP_CONCAT:
             ifm_used_b = min(hw.act_bank_size, tile_in_b + tile_out_b)
         prm_used_b = min(hw.param_sram_size, raw_param)
+        # In a hardware Super-Block, all sub-layers keep weights & params co-resident in WGT/PRM SRAM
+        if i in soc_super_map:
+            s_lo, s_hi = soc_super_map[i]
+            co_wgt = 0
+            co_prm = 0
+            for k in range(s_lo, s_hi + 1):
+                dk = layers[k]
+                ebk = 2 if dk.data_type == 1 else 1
+                if dk.op_type in (OP_CONV2D, OP_FC):
+                    co_wgt += dk.out_c * dk.in_c * dk.kernel_h * dk.kernel_w * ebk
+                elif dk.op_type == OP_DW_CONV:
+                    co_wgt += dk.in_c * dk.kernel_h * dk.kernel_w * ebk
+                pchk = dk.param_ch_count if dk.param_ch_count > 0 else (
+                    dk.out_c if dk.op_type in (OP_CONV2D, OP_DW_CONV, OP_FC) else 0
+                )
+                co_prm += pchk * PHYSICAL_PARAM_BYTES_PER_CH + (8 if dk.has_add else 0)
+            wgt_used_b = min(hw.weight_buf_size, max(wgt_used_b, co_wgt))
+            prm_used_b = min(hw.param_sram_size, max(prm_used_b, co_prm))
 
         # Actual external DDR traffic
         if in_from_sram:
@@ -1347,12 +1365,20 @@ def render_png_dashboard(
         gx, _ = map_rf(xv, 1.0)
         drw.line([gx, ry0, gx, ry1], fill=(30, 36, 44), width=1)
         drw.text((gx - 14, ry1 + 8), f"{xv:g}", font=fnt["tiny"], fill=MUTED)
-    drw.text(((rx0 + rx1) // 2 - 90, ry1 + 26), "Arithmetic Intensity (MAC / Byte)", font=fnt["small"], fill=MUTED)
+    drw.text(((rx0 + rx1) // 2 - 145, ry1 + 26),
+             "X: Arithmetic Intensity = MACs / Ext DDR Byte (log)", font=fnt["small"], fill=TXT)
 
     for yv in [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.8]:
         _, gy_p = map_rf(1.0, yv)
         drw.line([rx0, gy_p, rx1, gy_p], fill=(30, 36, 44), width=1)
-        drw.text((rx0 - 52, gy_p - 7), f"{yv:g}", font=fnt["tiny"], fill=MUTED)
+        drw.text((rx0 - 46, gy_p - 7), f"{yv:g}", font=fnt["tiny"], fill=MUTED)
+    # Rotated Y-axis label on left margin of Roofline panel
+    y_lbl_img = Image.new("RGBA", (260, 22), (0, 0, 0, 0))
+    ImageDraw.Draw(y_lbl_img).text(
+        (4, 2), "Y: Achieved Throughput (GMAC/s, log)", font=fnt["small"], fill=TXT
+    )
+    y_lbl_rot = y_lbl_img.rotate(90, expand=True)
+    img.paste(y_lbl_rot, (p2[0] + 10, (ry0 + ry1) // 2 - 130), y_lbl_rot)
 
     # Draw Roofs: 32b (0.8 GB/s), 64b (1.6 GB/s), 128b (3.2 GB/s) + Dense peak + DW peak
     dw_peak = (hw.dw_parallel_ch * freq_mhz) / 1000.0
@@ -1658,7 +1684,7 @@ def render_html_dashboard(
 </div>
 <div class="grid2">
   <div class="card"><h2>Interactive Log-Log Roofline (Hover Bubbles for Layer Details)</h2>
-    <svg id="rf" viewBox="0 0 760 360" style="width:100%;height:auto;background:#0d1117;border-radius:6px;"></svg>
+    <svg id="rf" viewBox="0 0 760 376" style="width:100%;height:auto;background:#0d1117;border-radius:6px;"></svg>
   </div>
   <div class="card"><h2>Actionable Optimization Advisor</h2>{adv_html}</div>
 </div>
@@ -1673,16 +1699,21 @@ def render_html_dashboard(
 const pts = {json.dumps(pts_js)};
 const peak = {peak_gmacs}, freq = {freq_mhz};
 const svg = document.getElementById('rf'), tip = document.getElementById('tip');
-const x0=58, y0=22, x1=735, y1=322, lxMin=-1.0, lxMax=2.4, lyMin=-1.3, lyMax=1.35;
+const x0=74, y0=22, x1=735, y1=318, lxMin=-1.0, lxMax=2.4, lyMin=-1.3, lyMax=1.35;
 const mx = ai => x0 + (Math.min(lxMax,Math.max(lxMin,Math.log10(Math.max(1e-3,ai))))-lxMin)/(lxMax-lxMin)*(x1-x0);
 const my = gm => y1 - (Math.min(lyMax,Math.max(lyMin,Math.log10(Math.max(1e-3,gm))))-lyMin)/(lyMax-lyMin)*(y1-y0);
 let h = '';
 [0.1,0.5,1,2,4,10,25,100].forEach(v=>{{ let x=mx(v); h+=`<line x1="${{x}}" y1="${{y0}}" x2="${{x}}" y2="${{y1}}" stroke="#21262d"/><text x="${{x-10}}" y="${{y1+16}}" fill="#8b949e" font-size="10">${{v}}</text>`; }});
-[0.1,0.5,1,2,4,8,12.8].forEach(v=>{{ let y=my(v); h+=`<line x1="${{x0}}" y1="${{y}}" x2="${{x1}}" y2="${{y}}" stroke="#21262d"/><text x="${{x0-42}}" y="${{y+4}}" fill="#8b949e" font-size="10">${{v}}</text>`; }});
+[0.1,0.5,1,2,4,8,12.8].forEach(v=>{{ let y=my(v); h+=`<line x1="${{x0}}" y1="${{y}}" x2="${{x1}}" y2="${{y}}" stroke="#21262d"/><text x="${{x0-36}}" y="${{y+4}}" fill="#8b949e" font-size="10">${{v}}</text>`; }});
+h+=`<text x="${{(x0+x1)/2}}" y="${{y1+42}}" fill="#e6edf3" font-size="12" text-anchor="middle">X: Arithmetic Intensity = Layer MACs / External DDR Bytes (MAC/B, log scale)</text>`;
+h+=`<text x="18" y="${{(y0+y1)/2}}" fill="#e6edf3" font-size="12" text-anchor="middle" transform="rotate(-90 18 ${{(y0+y1)/2}})">Y: Achieved Throughput = Effective Compute Speed (GMAC/s, log)</text>`;
 [[4,'#fb7185','32b'],[8,'#f59e0b','64b'],[16,'#76b900','128b']].forEach(([b,c,lbl])=>{{
   let bw = b*freq/1000, r = peak/bw;
   h+=`<polyline fill="none" stroke="${{c}}" stroke-width="${{b==={hw.ext_bw_bytes}?2.8:1.3}}" points="${{mx(0.1)}},${{my(0.1*bw)}} ${{mx(r)}},${{my(peak)}} ${{mx(250)}},${{my(peak)}}"/>`;
+  let lx=mx(r*0.48), ly=my(r*0.48*bw);
+  h+=`<text x="${{lx-24}}" y="${{ly-8}}" fill="${{c}}" font-size="10">${{lbl}} (${{bw.toFixed(1)}}GB/s)</text>`;
 }});
+h+=`<text x="${{x1-155}}" y="${{my(peak)-6}}" fill="#76b900" font-size="10">64-MAC Peak (${{peak.toFixed(1)}} GMAC/s)</text>`;
 pts.forEach((p,i)=>{{
   let cx=mx(p.ai), cy=my(p.gmacs), r=Math.max(4,Math.min(14,4+Math.sqrt(p.pct)*3.2));
   let col = p.op==='Conv1x1'?'#38bdf8':(p.op.startsWith('DW')?'#f59e0b':(p.op==='FC'?'#a78bfa':'#76b900'));
