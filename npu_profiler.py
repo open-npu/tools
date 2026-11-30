@@ -149,6 +149,7 @@ class SoCLogSummary:
     dma_proto: Optional[str] = None
     spad_kb: Optional[int] = None
     wall_cycles: Optional[int] = None
+    ddr_mode: Optional[str] = None
     layers: Dict[int, HWLayerPMU] = field(default_factory=dict)
     super_ranges: List[Tuple[int, int]] = field(default_factory=list)
     untiled_layers: List[int] = field(default_factory=list)
@@ -328,6 +329,7 @@ def parse_metadata_json(path: str) -> List[LayerDesc]:
 _RE_HW_CFG = re.compile(
     r"SPAD\s+(\d+)KB,\s+DMA\s+(\d+)b\s+(WB|AXI4),\s+HW config:\s+0x([0-9a-fA-F]+)"
 )
+_RE_DDR_SIM = re.compile(r"\[DDR Sim\]\s+Mode:\s+(IDEAL|REALISTIC)")
 _RE_PERF_L = re.compile(
     r"PERF_L(\d+)\s+npu=(\d+)\s+mac=(\d+)\s+dma=(\d+)\s+comp=(\d+)\s+ovlp=(\d+)"
 )
@@ -353,6 +355,10 @@ def parse_soc_log(path: str) -> SoCLogSummary:
             m_b = _RE_PERF_BEGIN.search(line)
             if m_b:
                 t_begin = int(m_b.group(1))
+                continue
+            m_ddr = _RE_DDR_SIM.search(line)
+            if m_ddr:
+                summary.ddr_mode = "ideal" if m_ddr.group(1) == "IDEAL" else "real"
                 continue
             m_e = _RE_PERF_END.search(line)
             if m_e:
@@ -474,10 +480,64 @@ def detect_super_blocks(layers: List[LayerDesc]) -> Dict[int, str]:
     return tags
 
 
+def estimate_ddr_dma_cycles(
+    d: LayerDesc,
+    ext_in: int,
+    ext_wgt: int,
+    ext_out: int,
+    ext_param: int,
+    tiled: bool,
+    num_tiles: int,
+    bw_bytes: int,
+    ddr_model: str = "real",
+) -> int:
+    """Estimate external DMA cycles under ideal 0-wait SRAM vs realistic 8-Bank DDR4."""
+    total_ext = ext_in + ext_wgt + ext_out + ext_param
+    if bw_bytes <= 0 or total_ext <= 0:
+        return 0
+    ideal_beats = math.ceil(total_ext / bw_bytes)
+    if ddr_model == "ideal":
+        return ideal_beats
+
+    # Realistic 8-Bank DDR4 @ 200 MHz NPU clock (matching wb_ddr_timing_bridge.v):
+    # - Sustained burst duty cycle (~0.75 eff) + periodic auto-refresh (52 / 1560 cyc)
+    # - Open-row read=18 cyc, write=8 cyc, 8-bank row-miss=+14 cyc (~50% hit -> +7 avg),
+    #   R/W turnaround=+6 cyc, 2 KB page boundary crossings.
+    col_tiled = tiled and (0 < d.tile_w < d.out_w)
+    kh_eff = (d.kernel_h - 1) * d.dilation_h + 1
+    tin_h = min(d.in_h, (d.tile_h - 1) * d.stride_h + kh_eff) if tiled else d.in_h
+
+    rd_bytes = ext_in + ext_wgt + ext_param
+    wr_bytes = ext_out
+    rd_bursts = 0
+    if ext_in > 0:
+        rd_bursts += (num_tiles * max(1, tin_h)) if col_tiled else max(1, num_tiles)
+        rd_bursts += ext_in // 2048
+    if ext_wgt > 0:
+        rd_bursts += max(1, ext_wgt // 2048)
+    if ext_param > 0:
+        rd_bursts += 1
+
+    wr_bursts = 0
+    if wr_bytes > 0:
+        wr_bursts += (num_tiles * max(1, d.tile_h)) if col_tiled else max(1, num_tiles)
+        wr_bursts += wr_bytes // 2048
+
+    turnarounds = (2 * num_tiles if (rd_bytes > 0 and wr_bytes > 0 and tiled)
+                   else (1 if (rd_bytes > 0 and wr_bytes > 0) else 0))
+
+    beat_cyc = math.ceil(ideal_beats / 0.75)
+    startup_cyc = rd_bursts * 25 + wr_bursts * 15 + turnarounds * 6
+    raw_cyc = beat_cyc + startup_cyc
+    refresh_cyc = (raw_cyc // 1560) * 52
+    return raw_cyc + refresh_cyc
+
+
 def analyze_model(
     layers: List[LayerDesc],
     hw: HWConfig,
     soc_log: Optional[SoCLogSummary] = None,
+    ddr_model: str = "real",
 ) -> List[LayerProfile]:
     profiles: List[LayerProfile] = []
     super_tags = detect_super_blocks(layers)
@@ -686,7 +746,11 @@ def analyze_model(
             ideal_ppu_cyc = math.ceil((out_px * d.out_c) / PPU_LANES)
             ideal_comp_cyc = ideal_ppu_cyc
 
-        ideal_dma_cyc = math.ceil(total_ext / hw.ext_bw_bytes) if hw.ext_bw_bytes > 0 else 0
+        ideal_dma_cyc = estimate_ddr_dma_cycles(
+            d, ext_in, ext_wgt, ext_out, ext_param,
+            tiled=tiled, num_tiles=num_tiles,
+            bw_bytes=hw.ext_bw_bytes, ddr_model=ddr_model,
+        )
         # With DB_EN or internal overlap, part of DMA overlaps compute; single-buffer serializes
         if db_en and tiled:
             est_cyc = max(ideal_comp_cyc, ideal_dma_cyc) + math.ceil(0.15 * min(ideal_comp_cyc, ideal_dma_cyc))
@@ -1397,14 +1461,14 @@ def render_png_dashboard(
         lx_lbl, ly_lbl = map_rf(ridge * 0.48, ridge * 0.48 * bw_gbs)
         drw.text((lx_lbl - 28, ly_lbl - 16), f"{rlbl} ({bw_gbs:.1f}GB/s)", font=fnt["tiny"], fill=rcol)
 
-    # Plot layer bubbles
+    # Plot layer bubbles (cluster co-located points + collision-free callout badges)
     fam_colors = {
         "Conv1x1": CYAN,
         "DW3x3": AMBER,
         "GlobalDW": AMBER,
         "FC": VIOLET,
     }
-    top_cyc_ids = {p.idx for p in sorted(profiles, key=cyc_fn, reverse=True)[:6]}
+    clusters = []
     for p in profiles:
         c = cyc_fn(p)
         if p.macs <= 0 or c <= 0:
@@ -1412,18 +1476,66 @@ def render_png_dashboard(
         ai_v = p.macs / max(1, p.total_ext_bytes)
         gm_v = (p.macs / c) * (freq_mhz / 1000.0)
         px, py = map_rf(ai_v, gm_v)
-        rad = max(5, min(16, int(4 + 28 * math.sqrt(c / total_cycles))))
-        bcol = fam_colors.get(p.op_family, NV_GREEN)
-        drw.ellipse([px - rad, py - rad, px + rad, py + rad], fill=bcol, outline=TXT, width=1)
-        if p.idx in top_cyc_ids:
-            drw.text((px + rad + 4, py - 7), f"L{p.idx}", font=fnt["tiny"], fill=TXT)
+        placed = False
+        for cl in clusters:
+            if math.hypot(px - cl["px"], py - cl["py"]) <= 11.0 and cl["fam"] == p.op_family:
+                cl["items"].append(p)
+                cl["cyc"] += c
+                placed = True
+                break
+        if not placed:
+            clusters.append({"px": px, "py": py, "fam": p.op_family, "items": [p], "cyc": c})
+
+    for cl in clusters:
+        rad = max(7, min(18, int(5 + 28 * math.sqrt(cl["cyc"] / total_cycles))))
+        cl["rad"] = rad
+        bcol = fam_colors.get(cl["fam"], NV_GREEN)
+        px, py = cl["px"], cl["py"]
+        drw.ellipse([px - rad, py - rad, px + rad, py + rad], fill=bcol, outline=TXT, width=2)
+        in_txt = f"{cl['items'][0].idx}" if len(cl["items"]) == 1 else f"{cl['items'][0].idx}+"
+        if rad >= 8 and len(in_txt) <= 3:
+            tw = len(in_txt) * 6
+            drw.text((px - tw // 2, py - 6), in_txt, font=fnt["tiny"], fill=(10, 14, 18))
+
+    # Draw non-overlapping callout badges with leader lines for top 8 hotspot clusters
+    placed_boxes = []
+    cand_offsets = [(16, -22), (16, 8), (-125, -22), (-125, 8), (10, -40), (10, 24), (-130, -40), (-130, 24)]
+    for cl in sorted(clusters, key=lambda x: x["cyc"], reverse=True)[:8]:
+        ids = [str(it.idx) for it in cl["items"]]
+        id_str = "L" + (",".join(ids) if len(ids) <= 3 else f"{ids[0]}..{ids[-1]}({len(ids)}x)")
+        pct_s = 100.0 * cl["cyc"] / total_cycles
+        lbl = f"{id_str} {cl['fam']} ({pct_s:.1f}%)"
+        bw_px = len(lbl) * 6 + 10
+        bh_px = 16
+        px, py, rad = cl["px"], cl["py"], cl["rad"]
+        best_box = None
+        for dx, dy in cand_offsets:
+            tx = max(rx0 + 4, min(rx1 - bw_px - 4, px + (dx if dx > 0 else dx - bw_px + 115)))
+            ty = max(ry0 + 26, min(ry1 - bh_px - 4, py + dy))
+            cand = (tx, ty, tx + bw_px, ty + bh_px)
+            if not any(not (cand[2] + 3 < b[0] or cand[0] - 3 > b[2] or cand[3] + 2 < b[1] or cand[1] - 2 > b[3])
+                       for b in placed_boxes):
+                best_box = cand
+                break
+        if best_box is None:
+            tx = max(rx0 + 4, min(rx1 - bw_px - 4, px + rad + 6))
+            ty = max(ry0 + 26, min(ry1 - bh_px - 4, py - 8))
+            best_box = (tx, ty, tx + bw_px, ty + bh_px)
+        placed_boxes.append(best_box)
+        cx_b = best_box[0] if best_box[0] > px else best_box[2]
+        cy_b = (best_box[1] + best_box[3]) // 2
+        bcol = fam_colors.get(cl["fam"], NV_GREEN)
+        drw.line([px, py, cx_b, cy_b], fill=bcol, width=1)
+        drw.rounded_rectangle(best_box, radius=4, fill=(22, 28, 38), outline=bcol, width=1)
+        drw.text((best_box[0] + 5, best_box[1] + 2), lbl, font=fnt["tiny"], fill=TXT)
 
     # Legend inside Roofline
-    leg_x = rx0 + 14
+    leg_x = rx0 + 10
     for l_txt, l_col in [("Conv3x3/7x7", NV_GREEN), ("Conv1x1", CYAN), ("DWConv", AMBER), ("FC", VIOLET)]:
-        drw.ellipse([leg_x, ry0 + 10, leg_x + 10, ry0 + 20], fill=l_col)
-        drw.text((leg_x + 15, ry0 + 8), l_txt, font=fnt["tiny"], fill=TXT)
-        leg_x += 108
+        drw.ellipse([leg_x, ry0 + 8, leg_x + 10, ry0 + 18], fill=l_col, outline=TXT)
+        drw.text((leg_x + 14, ry0 + 6), l_txt, font=fnt["tiny"], fill=TXT)
+        leg_x += 104
+    drw.text((leg_x + 6, ry0 + 6), "Bubble Size = Cycle% | Inside # = Layer ID", font=fnt["tiny"], fill=MUTED)
 
     # ── Panel 3: 4-Bank On-Chip SRAM ("Cache") & Traffic Waterfall (Middle Left) ──
     p3 = (24, 610, 1088, 1030)
@@ -1631,7 +1743,7 @@ def render_html_dashboard(
                 "regime": p.bound_regime,
             })
         rows_html.append(
-            f"<tr><td>L{p.idx}</td><td>{_html.escape(p.op_family)}</td>"
+            f"<tr id='row-L{p.idx}'><td><b>L{p.idx}</b></td><td>{_html.escape(p.op_family)}</td>"
             f"<td>{_html.escape(p.shape_str)}</td><td class='num'>{c:,}</td>"
             f"<td class='num'>{100.0 * c / total_cycles:.1f}%</td>"
             f"<td class='num'>{dsol:.1f}%</td>"
@@ -1683,7 +1795,14 @@ def render_html_dashboard(
   <div class="kpi"><div class="k">Ext DDR Traffic</div><div class="v" style="color:#a78bfa">{_fmt_bytes(total_ext)}</div></div>
 </div>
 <div class="grid2">
-  <div class="card"><h2>Interactive Log-Log Roofline (Hover Bubbles for Layer Details)</h2>
+  <div class="card"><h2>Interactive Log-Log Roofline (Hover or Click Layer Bubbles -> Jump to Row)</h2>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin-bottom:8px;color:#e6edf3;align-items:center;">
+      <span><b style="color:#76b900">●</b> Conv3x3/7x7</span>
+      <span><b style="color:#38bdf8">●</b> Conv1x1</span>
+      <span><b style="color:#f59e0b">●</b> DWConv</span>
+      <span><b style="color:#a78bfa">●</b> FC</span>
+      <span style="color:#8b949e">| 圆内数字 = 层号 L# · 圆面积 = 耗时占比% · 点击气泡定位表格行</span>
+    </div>
     <svg id="rf" viewBox="0 0 760 376" style="width:100%;height:auto;background:#0d1117;border-radius:6px;"></svg>
   </div>
   <div class="card"><h2>Actionable Optimization Advisor</h2>{adv_html}</div>
@@ -1714,18 +1833,57 @@ h+=`<text x="18" y="${{(y0+y1)/2}}" fill="#e6edf3" font-size="12" text-anchor="m
   h+=`<text x="${{lx-24}}" y="${{ly-8}}" fill="${{c}}" font-size="10">${{lbl}} (${{bw.toFixed(1)}}GB/s)</text>`;
 }});
 h+=`<text x="${{x1-155}}" y="${{my(peak)-6}}" fill="#76b900" font-size="10">64-MAC Peak (${{peak.toFixed(1)}} GMAC/s)</text>`;
-pts.forEach((p,i)=>{{
-  let cx=mx(p.ai), cy=my(p.gmacs), r=Math.max(4,Math.min(14,4+Math.sqrt(p.pct)*3.2));
-  let col = p.op==='Conv1x1'?'#38bdf8':(p.op.startsWith('DW')?'#f59e0b':(p.op==='FC'?'#a78bfa':'#76b900'));
-  h+=`<circle cx="${{cx}}" cy="${{cy}}" r="${{r}}" fill="${{col}}" fill-opacity="0.82" stroke="#e6edf3" stroke-width="1" data-i="${{i}}"/>`;
+const clusters=[];
+pts.forEach(p=>{{
+  let cx=mx(p.ai), cy=my(p.gmacs);
+  let hit=clusters.find(c=>Math.hypot(cx-c.cx,cy-c.cy)<=11 && c.op===p.op);
+  if(hit){{ hit.items.push(p); hit.pct+=p.pct; hit.cyc+=p.cyc; }}
+  else clusters.push({{cx,cy,op:p.op,items:[p],pct:p.pct,cyc:p.cyc}});
+}});
+clusters.forEach((cl,ci)=>{{
+  let r=Math.max(7,Math.min(17,5+Math.sqrt(cl.pct)*3.2));
+  cl.r=r;
+  let col = cl.op==='Conv1x1'?'#38bdf8':(cl.op.startsWith('DW')?'#f59e0b':(cl.op==='FC'?'#a78bfa':'#76b900'));
+  cl.col=col;
+  let inTxt = cl.items.length===1 ? `${{cl.items[0].idx}}` : `${{cl.items[0].idx}}+`;
+  h+=`<circle cx="${{cl.cx}}" cy="${{cl.cy}}" r="${{r}}" fill="${{col}}" fill-opacity="0.88" stroke="#e6edf3" stroke-width="1.4" style="cursor:pointer" data-ci="${{ci}}"/>`;
+  h+=`<text x="${{cl.cx}}" y="${{cl.cy+3.5}}" fill="#0d1117" font-size="9.5" font-weight="700" text-anchor="middle" pointer-events="none">${{inTxt}}</text>`;
+}});
+const boxes=[], offs=[[14,-20],[14,8],[-130,-20],[-130,8],[10,-38],[10,24],[-135,-38],[-135,24]];
+[...clusters].sort((a,b)=>b.pct-a.pct).slice(0,8).forEach(cl=>{{
+  let ids=cl.items.map(x=>x.idx);
+  let idStr='L'+(ids.length<=3?ids.join(','):`${{ids[0]}}..${{ids[ids.length-1]}} (${{ids.length}}x)`);
+  let lbl=`${{idStr}} ${{cl.op}} (${{cl.pct.toFixed(1)}}%)`;
+  let bw=lbl.length*6.2+10, bh=16, box=null;
+  for(const [dx,dy] of offs){{
+    let tx=Math.max(x0+4,Math.min(x1-bw-4, cl.cx+(dx>0?dx:dx-bw+120)));
+    let ty=Math.max(y0+6,Math.min(y1-bh-4, cl.cy+dy));
+    let cand=[tx,ty,tx+bw,ty+bh];
+    if(!boxes.some(b=>!(cand[2]+3<b[0]||cand[0]-3>b[2]||cand[3]+2<b[1]||cand[1]-2>b[3]))){{ box=cand; break; }}
+  }}
+  if(!box){{ let tx=Math.max(x0+4,Math.min(x1-bw-4,cl.cx+cl.r+6)), ty=Math.max(y0+6,Math.min(y1-bh-4,cl.cy-8)); box=[tx,ty,tx+bw,ty+bh]; }}
+  boxes.push(box);
+  let lx=box[0]>cl.cx?box[0]:box[2], ly=(box[1]+box[3])/2;
+  h+=`<line x1="${{cl.cx}}" y1="${{cl.cy}}" x2="${{lx}}" y2="${{ly}}" stroke="${{cl.col}}" stroke-width="1" pointer-events="none"/>`;
+  h+=`<rect x="${{box[0]}}" y="${{box[1]}}" width="${{bw}}" height="${{bh}}" rx="4" fill="#161b22" stroke="${{cl.col}}" stroke-width="1" pointer-events="none"/>`;
+  h+=`<text x="${{box[0]+5}}" y="${{box[1]+11.5}}" fill="#e6edf3" font-size="10" font-family="monospace" pointer-events="none">${{lbl}}</text>`;
 }});
 svg.innerHTML = h;
 svg.addEventListener('mousemove', e=>{{
-  const idx = e.target.getAttribute('data-i');
-  if(idx===null){{ tip.style.display='none'; return; }}
-  const p = pts[+idx];
+  const ci = e.target.getAttribute('data-ci');
+  if(ci===null){{ tip.style.display='none'; return; }}
+  const cl = clusters[+ci];
   tip.style.display='block'; tip.style.left=(e.clientX+14)+'px'; tip.style.top=(e.clientY+14)+'px';
-  tip.innerHTML = `<b>L${{p.idx}} (${{p.op}})</b><br>${{p.shape}}<br>Cycles: ${{p.cyc.toLocaleString()}} (${{p.pct}}%)<br>Throughput: ${{p.gmacs}} GMAC/s | AI: ${{p.ai}} MAC/B<br>Regime: ${{p.regime}}`;
+  tip.innerHTML = cl.items.map(p=>`<b>L${{p.idx}} (${{p.op}})</b> — ${{p.shape}}<br>Cycles: ${{p.cyc.toLocaleString()}} (${{p.pct}}%) | ${{p.gmacs}} GMAC/s | AI=${{p.ai}} MAC/B | ${{p.regime}}`).join('<hr style="border:0;border-top:1px solid #30363d;margin:5px 0">');
+}});
+svg.addEventListener('click', e=>{{
+  const ci = e.target.getAttribute('data-ci');
+  if(ci===null) return;
+  const firstId = clusters[+ci].items[0].idx;
+  document.querySelectorAll('tbody tr').forEach(r=>r.style.background='');
+  clusters[+ci].items.forEach(p=>{{ const r=document.getElementById('row-L'+p.idx); if(r) r.style.background='#2d3b22'; }});
+  const el = document.getElementById('row-L'+firstId);
+  if(el) el.scrollIntoView({{behavior:'smooth', block:'center'}});
 }});
 </script></body></html>"""
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -1799,6 +1957,8 @@ def main() -> None:
                         help="Optional path to export Nsight-style multi-panel PNG chart")
     parser.add_argument("--html-out", type=str, default=None,
                         help="Optional path to export interactive HTML Roofline & SRAM dashboard")
+    parser.add_argument("--ddr-model", type=str, choices=["real", "ideal"], default="real",
+                        help="Analytical external memory timing model: 'real' (8-bank DDR4 latency/refresh, default) or 'ideal' (0-wait SRAM)")
     add_hw_args(parser)
     args = parser.parse_args()
 
@@ -1806,17 +1966,18 @@ def main() -> None:
         parser.error("Provide either --model <file.npu1.bin> or --meta <metadata.json> (or run 'selftest').")
 
     soc_log = parse_soc_log(args.soc_log) if args.soc_log else None
-    # Auto-sync DMA bus width/proto from SoC log if user didn't explicitly pass --dma-bus-width / --ext-bw
+    # Auto-sync DMA bus width/proto/ddr_mode from SoC log if user didn't explicitly override
     if soc_log and args.dma_bus_width is None and args.ext_bw is None and soc_log.dma_width_bits:
         args.dma_bus_width = soc_log.dma_width_bits
     if soc_log and args.dma_bus_proto is None and soc_log.dma_proto:
         args.dma_bus_proto = soc_log.dma_proto
+    ddr_model = soc_log.ddr_mode if (soc_log and soc_log.ddr_mode) else args.ddr_model
 
     hw = hw_config_from_args(args)
     layers = parse_npu1_binary(args.model) if args.model else parse_metadata_json(args.meta)
     label = args.label or os.path.basename(args.model or os.path.dirname(os.path.abspath(args.meta)))
 
-    profiles = analyze_model(layers, hw, soc_log=soc_log)
+    profiles = analyze_model(layers, hw, soc_log=soc_log, ddr_model=ddr_model)
     print_report(label, layers, profiles, hw, freq_mhz=args.freq_mhz, top_n=args.top, soc_log=soc_log)
 
     if args.png_out:
