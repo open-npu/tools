@@ -11,150 +11,23 @@ import math
 from hw_config import HWConfig, DEFAULT_HW
 
 
-def compute_tiling(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
-                   kernel_h=1, kernel_w=1, stride_h=1, stride_w=1,
-                   dilation_h=1, dilation_w=1, elem_size=2,
-                   double_buffer=False, profile=None):
-    """Compute optimal tile dimensions for a layer.
-
-    Args:
-        op_type: 'conv', 'dw', 'pool', 'fc', 'add', 'resize', 'concat'
-        in_h, in_w, in_c: input dimensions
-        out_h, out_w, out_c: output dimensions
-        kernel_h, kernel_w: convolution kernel size
-        stride_h, stride_w: stride
-        dilation_h, dilation_w: dilation
-        elem_size: bytes per element (1=INT8, 2=INT16)
-        double_buffer: if True, use half activation-bank capacity (ping/pong).
-                       Weight SRAM remains a single full-capacity 80KB bank.
-        profile: HWProfile instance (default: NPU_FULL)
-
-    Returns:
-        dict with keys: tile_h, tile_w, tile_num_h, tile_num_w, tile_oc,
-              per_tile_store_en
-              (tile_h/w = 0 and tile_num_h/w = 0 means no tiling needed)
-              per_tile_store_en: True when a spatially tiled layer must store
-                  each tile to NHWC DDR before its SRAM region is reused.
-                  False only when the full output remains resident.
-    """
-    if profile is None:
-        profile = DEFAULT_HW
-
-    # DB_EN ping-pongs the activation SRAM only. The RTL has one full-capacity
-    # weight SRAM and reloads each OC group at address 0; treating it as two
-    # 40KB banks creates artificial OC groups that hardware does not require.
-    ifm_bank = profile.act_bank_size // 2 if double_buffer else profile.act_bank_size
-    ofm_bank = profile.ofm_bank_size // 2 if double_buffer else profile.ofm_bank_size
-    # Concat has an in-place cumulative output contract; keep its conservative
-    # single-bank accounting below.
-    act_bank = min(ifm_bank, ofm_bank)
-    weight_buf = profile.weight_buf_size
-    param_max_ch = profile.param_sram_max_ch
-
-    # FC doesn't do spatial tiling
-    if op_type == 'fc':
-        return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
-                'tile_oc': out_c, 'per_tile_store_en': False}
-
-    # Global depthwise kernels use the RTL's dedicated channel-slice streaming
-    # path; their full activation tensor intentionally does not reside in SRAM.
-    if (op_type == 'dw' and out_h == 1 and out_w == 1
-            and kernel_h == in_h and kernel_w == in_w):
-        return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
-                'tile_oc': out_c, 'per_tile_store_en': False}
-
-    # Global pooling has the corresponding RTL channel-slice stream path.
-    if (op_type == 'pool' and out_h == 1 and out_w == 1
-            and kernel_h == in_h and kernel_w == in_w):
-        return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
-                'tile_oc': out_c, 'per_tile_store_en': False}
-
-    # Concat: the input stays resident while the (wider) output is scattered
-    # into the same SRAM (out_base = in_words), so input + output must coexist.
-    # An untiled concat that exceeds one bank silently wraps the SRAM address
-    # (e.g. 26x26x64 -> 26x26x192 INT8: 10816w in + 32448w out vs 12288w).
-    # Fix: tile along rows (tile_w = out_w) so one bank holds tile_h rows of
-    # input plus tile_h rows of output.
-    if op_type == 'concat':
-        full_in = in_h * in_w * in_c * elem_size
-        full_out = out_h * out_w * out_c * elem_size
-        if not double_buffer and (full_in + full_out) <= act_bank:
-            return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
-                    'tile_oc': out_c, 'per_tile_store_en': False}
-        # Per-tile budget is one FULL bank (DB ping-pong alternates banks, and
-        # input (offset 0) + output (offset tile_in_words) coexist within it).
-        bank = profile.act_bank_size
-        per_row = out_w * (in_c + out_c) * elem_size
-        tile_h = max(1, min(out_h, bank // per_row))
-        tile_num_h = math.ceil(out_h / tile_h)
-        return {'tile_h': tile_h, 'tile_w': out_w,
-                'tile_num_h': tile_num_h, 'tile_num_w': 1,
-                'tile_oc': out_c, 'per_tile_store_en': True}
-
-    # Effective kernel size (with dilation)
-    kh_eff = (kernel_h - 1) * dilation_h + 1
-    kw_eff = (kernel_w - 1) * dilation_w + 1
-
-    # Compute tile_oc (output channel tiling due to weight buffer constraint)
-    if op_type in ('conv',):
-        weight_per_oc = kernel_h * kernel_w * in_c * elem_size
-        if weight_per_oc > 0:
-            tile_oc = min(out_c, weight_buf // weight_per_oc)
-            tile_oc = min(tile_oc, param_max_ch)
-            tile_oc = max(tile_oc, 1)
-        else:
-            tile_oc = out_c
-    elif op_type == 'dw':
-        # DW conv: weight = in_c * kh * kw, out_c = in_c, no OC tiling
-        tile_oc = out_c
-    else:
-        # Pool, Add, Resize: no weight, tile_oc = out_c
-        tile_oc = out_c
-
-    # Check if the entire layer fits without tiling
-    in_mult = 2 if op_type == 'add' else 1
-    full_input_size = in_mult * in_h * in_w * in_c * elem_size
-    full_output_size = out_h * out_w * out_c * elem_size
-    full_weight_size = kernel_h * kernel_w * in_c * out_c * elem_size if op_type == 'conv' else 0
-
-    # IFM and OFM are separate physical SRAMs. DB_EN halves each independently.
-    # When both full tensors fit on chip, OC groups reload weights in-place
-    # without needing spatial tiling.
-    coexist_ok = (full_input_size <= ifm_bank
-                  and full_output_size <= ofm_bank)
-    if coexist_ok:
-        return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
-                'tile_oc': tile_oc, 'per_tile_store_en': False}
-
-    # Search for optimal output tile size
-    # Strategy: maximize tile area while preferring square-ish tiles
-    # (square tiles minimize halo overhead ratio)
-
+def _solve_tiling_for_banks(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
+                            kh_eff, kw_eff, stride_h, stride_w, elem_size,
+                            tile_oc, in_mult, ifm_bank, ofm_bank, ifm_banks):
+    """Solve optimal tile dimensions for a fixed (ifm_bank, ofm_bank) capacity."""
     best_tile_h = None
     best_tile_w = None
     best_area = 0
 
-    # Search: try all reasonable tile sizes, pick largest area with smallest perimeter
-    # Limit search space for efficiency
     max_tile_h = min(out_h, ofm_bank // (tile_oc * elem_size))
     max_tile_w = min(out_w, ofm_bank // (tile_oc * elem_size))
 
-    # PTS 2D store places each tile at DDR byte offset (tx*tile_w*out_c*elem_size);
-    # the DMA writes whole words, so that offset must stay a multiple of 4. When
-    # out_c*elem_size is not a multiple of 4 (e.g. out_c=18 INT8), any column
-    # tiling (tile_w < out_w) yields a non-word-aligned store offset and corrupts
-    # the output. Restrict to full-width tiles (tile_w = out_w, no column tiling)
-    # so the per-tile offset ty*tile_h*out_w*out_c*elem_size stays word-aligned.
     force_full_width = (out_c * elem_size) % 4 != 0
     if force_full_width:
         tile_w_candidates = [out_w] if out_w <= max_tile_w else []
     else:
         tile_w_candidates = range(1, max_tile_w + 1)
 
-    # INT16 pool PTS does not support a partial final tile: its vectorized
-    # writeback emits complete 32-bit element pairs and can overwrite the next
-    # NHWC row at a right/bottom tail.  Keep INT8's established search
-    # unchanged, but choose exact divisors for INT16 pooling.
     exact_pool_tiles = op_type == 'pool' and elem_size == 2
 
     for tile_h in range(1, max_tile_h + 1):
@@ -163,21 +36,16 @@ def compute_tiling(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
         for tile_w in tile_w_candidates:
             if exact_pool_tiles and out_w % tile_w:
                 continue
-            # Output tile constraint: tile_h * tile_w * tile_oc * elem_size <= act_bank
             out_tile_size = tile_h * tile_w * tile_oc * elem_size
             if out_tile_size > ofm_bank:
-                break  # tile_w only grows, so break inner loop
+                break
 
-            # Input tile dimensions (including halo for convolution)
             in_tile_h = tile_h * stride_h + kh_eff - stride_h
             in_tile_w = tile_w * stride_w + kw_eff - stride_w
-
-            # Input tile constraint: in_tile_h * in_tile_w * in_c * elem_size <= act_bank
             in_tile_size = in_mult * in_tile_h * in_tile_w * in_c * elem_size
             if in_tile_size > ifm_bank:
-                break  # tile_w only grows, so break inner loop
+                break
 
-            # This tile is valid. Prefer larger area; tie-break by squareness.
             area = tile_h * tile_w
             if area > best_area or (area == best_area and
                                     abs(tile_h - tile_w) < abs(best_tile_h - best_tile_w)):
@@ -222,18 +90,14 @@ def compute_tiling(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
             f"input={real_in}B/{ifm_bank}B output={real_out}B/{ofm_bank}B"
         )
 
-    # Compute tile counts
     tile_num_h = math.ceil(out_h / tile_h)
     tile_num_w = math.ceil(out_w / tile_w)
 
-    # If only 1 tile in each direction and it covers the full output,
-    # no tiling needed (just direct compute)
     if tile_num_h == 1 and tile_num_w == 1 and tile_oc == out_c:
         return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
-                'tile_oc': out_c, 'per_tile_store_en': False}
+                'tile_oc': out_c, 'per_tile_store_en': False,
+                'ifm_banks': ifm_banks}
 
-    # Every spatial tile must be stored before the next tile reuses OFM SRAM.
-    # The controller supports this in both ping/pong and single-buffer modes.
     return {
         'tile_h': tile_h,
         'tile_w': tile_w,
@@ -241,7 +105,125 @@ def compute_tiling(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
         'tile_num_w': tile_num_w,
         'tile_oc': tile_oc,
         'per_tile_store_en': True,
+        'ifm_banks': ifm_banks,
     }
+
+
+def compute_tiling(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
+                   kernel_h=1, kernel_w=1, stride_h=1, stride_w=1,
+                   dilation_h=1, dilation_w=1, elem_size=2,
+                   double_buffer=False, profile=None):
+    """Compute optimal tile dimensions and IFM/OFM pool bank split for a layer."""
+    if profile is None:
+        profile = DEFAULT_HW
+
+    ifm_bank_def = profile.act_bank_size // 2 if double_buffer else profile.act_bank_size
+    ofm_bank_def = profile.ofm_bank_size // 2 if double_buffer else profile.ofm_bank_size
+    act_bank = min(ifm_bank_def, ofm_bank_def)
+    weight_buf = profile.weight_buf_size
+    param_max_ch = profile.param_sram_max_ch
+
+    # FC doesn't do spatial tiling
+    if op_type == 'fc':
+        return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
+                'tile_oc': out_c, 'per_tile_store_en': False, 'ifm_banks': 0}
+
+    # Global depthwise kernels use the RTL's dedicated channel-slice streaming
+    # path; their full activation tensor intentionally does not reside in SRAM.
+    if (op_type == 'dw' and out_h == 1 and out_w == 1
+            and kernel_h == in_h and kernel_w == in_w):
+        return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
+                'tile_oc': out_c, 'per_tile_store_en': False, 'ifm_banks': 0}
+
+    # Global pooling has the corresponding RTL channel-slice stream path.
+    if (op_type == 'pool' and out_h == 1 and out_w == 1
+            and kernel_h == in_h and kernel_w == in_w):
+        return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
+                'tile_oc': out_c, 'per_tile_store_en': False, 'ifm_banks': 0}
+
+    # Concat: keep conservative single-bank accounting (ifm_banks = 0).
+    if op_type == 'concat':
+        full_in = in_h * in_w * in_c * elem_size
+        full_out = out_h * out_w * out_c * elem_size
+        if not double_buffer and (full_in + full_out) <= act_bank:
+            return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
+                    'tile_oc': out_c, 'per_tile_store_en': False, 'ifm_banks': 0}
+        bank = profile.act_bank_size
+        per_row = out_w * (in_c + out_c) * elem_size
+        tile_h = max(1, min(out_h, bank // per_row))
+        tile_num_h = math.ceil(out_h / tile_h)
+        return {'tile_h': tile_h, 'tile_w': out_w,
+                'tile_num_h': tile_num_h, 'tile_num_w': 1,
+                'tile_oc': out_c, 'per_tile_store_en': True, 'ifm_banks': 0}
+
+    kh_eff = (kernel_h - 1) * dilation_h + 1
+    kw_eff = (kernel_w - 1) * dilation_w + 1
+
+    if op_type in ('conv',):
+        weight_per_oc = kernel_h * kernel_w * in_c * elem_size
+        if weight_per_oc > 0:
+            tile_oc = min(out_c, weight_buf // weight_per_oc)
+            tile_oc = min(tile_oc, param_max_ch)
+            tile_oc = max(tile_oc, 1)
+        else:
+            tile_oc = out_c
+    else:
+        tile_oc = out_c
+
+    in_mult = 2 if op_type == 'add' else 1
+    full_input_size = in_mult * in_h * in_w * in_c * elem_size
+    full_output_size = out_h * out_w * out_c * elem_size
+
+    splits = profile.act_pool_splits() if hasattr(profile, 'act_pool_splits') else [
+        (0, profile.act_bank_size, profile.ofm_bank_size)
+    ]
+
+    # 1. Check if any elastic pool split lets the whole tensor coexist untiled
+    #    (default split is checked first so ties keep ifm_banks == 0).
+    for cand_banks, raw_ifm, raw_ofm in splits:
+        ifm_b = raw_ifm // 2 if double_buffer else raw_ifm
+        ofm_b = raw_ofm // 2 if double_buffer else raw_ofm
+        if (full_input_size <= ifm_b and full_output_size <= ofm_b
+                and out_c <= param_max_ch):
+            return {'tile_h': 0, 'tile_w': 0, 'tile_num_h': 0, 'tile_num_w': 0,
+                    'tile_oc': tile_oc, 'per_tile_store_en': False,
+                    'ifm_banks': cand_banks}
+
+    # 2. Search across all elastic pool splits to minimize tile count and Halo traffic.
+    best_res = None
+    best_cost = None
+    last_err = None
+    for cand_banks, raw_ifm, raw_ofm in splits:
+        ifm_b = raw_ifm // 2 if double_buffer else raw_ifm
+        ofm_b = raw_ofm // 2 if double_buffer else raw_ofm
+        try:
+            res = _solve_tiling_for_banks(
+                op_type, in_h, in_w, in_c, out_h, out_w, out_c,
+                kh_eff, kw_eff, stride_h, stride_w, elem_size,
+                tile_oc, in_mult, ifm_b, ofm_b, cand_banks,
+            )
+        except ValueError as exc:
+            last_err = exc
+            continue
+
+        if res['tile_h'] == 0:
+            return res
+
+        th, tw = res['tile_h'], res['tile_w']
+        nh, nw = res['tile_num_h'], res['tile_num_w']
+        ntiles = nh * nw
+        sum_ih = sum((min(th, out_h - ty * th) - 1) * stride_h + kh_eff for ty in range(nh))
+        sum_iw = sum((min(tw, out_w - tx * tw) - 1) * stride_w + kw_eff for tx in range(nw))
+        clipped_in_elems = sum_ih * sum_iw
+        non_def = 0 if cand_banks == 0 else 1
+        cost = (ntiles, clipped_in_elems, non_def, -(th * tw), abs(th - tw))
+        if best_cost is None or cost < best_cost:
+            best_cost = cost
+            best_res = res
+
+    if best_res is None:
+        raise last_err
+    return best_res
 
 
 def print_tiling_summary(layers_info, label=""):

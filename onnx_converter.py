@@ -1962,7 +1962,11 @@ def convert_model(model_path, calib_dir, input_path, output_path,
 
         # Converged DB re-tiling: shrink oversized tiles for layers > 0 when
         # single-OC-group compute can overlap ping/pong prefetch and background
-        # per-tile store.
+        # per-tile store. First check if an elastic pool split already fits
+        # (th_sb, tw_sb) in ping/pong halves without shrinking the tile at all.
+        splits = profile.act_pool_splits() if hasattr(profile, 'act_pool_splits') else [
+            (0, profile.act_bank_size, profile.ofm_bank_size)
+        ]
         if idx_l > 0 and tile_sb['tile_h'] > 0 and cfg.op_type in (OP_CONV2D, OP_DW_CONV, OP_ELTWISE_ADD):
             th_sb, tw_sb = tile_sb['tile_h'], tile_sb['tile_w']
             kh_eff = (eff_kh - 1) * max(1, cfg.dilation_h) + 1
@@ -1976,26 +1980,39 @@ def convert_model(model_path, calib_dir, input_path, output_path,
             wgt_bytes = (cfg.out_c * k_depth * elem_size) if cfg.op_type == OP_CONV2D else 0
             group_major = (cfg.op_type == OP_CONV2D and wgt_bytes > profile.weight_buf_size)
             ofm_db_worthwhile = (cfg.op_type == OP_CONV2D and k_depth <= 16)
-            if not group_major and (need_in > half_ifm or (tile_out_bytes > half_ofm and ofm_db_worthwhile)):
-                try:
-                    tile = compute_tiling(
-                        op_type=op_name,
-                        in_h=cfg.in_h, in_w=cfg.in_w, in_c=cfg.in_c,
-                        out_h=cfg.out_h, out_w=cfg.out_w, out_c=cfg.out_c,
-                        kernel_h=eff_kh, kernel_w=eff_kw,
-                        stride_h=eff_sh, stride_w=eff_sw,
-                        dilation_h=cfg.dilation_h, dilation_w=cfg.dilation_w,
-                        elem_size=elem_size,
-                        double_buffer=True,
-                        profile=profile,
-                    )
-                except ValueError:
-                    tile = tile_sb
+            sb_ifm, sb_ofm = profile.resolve_act_banks(tile_sb.get('ifm_banks', 0))
+            sb_db_fits = (need_in <= (sb_ifm // 2) and tile_out_bytes <= (sb_ofm // 2))
+            if not group_major and not sb_db_fits:
+                free_db_b = None
+                for cand_b, cand_ifm, cand_ofm in splits:
+                    if need_in <= (cand_ifm // 2) and tile_out_bytes <= (cand_ofm // 2):
+                        free_db_b = cand_b
+                        break
+                if free_db_b is not None:
+                    tile = dict(tile_sb)
+                    tile['ifm_banks'] = free_db_b
+                elif need_in > (sb_ifm // 2) or (tile_out_bytes > (sb_ofm // 2) and ofm_db_worthwhile):
+                    try:
+                        tile = compute_tiling(
+                            op_type=op_name,
+                            in_h=cfg.in_h, in_w=cfg.in_w, in_c=cfg.in_c,
+                            out_h=cfg.out_h, out_w=cfg.out_w, out_c=cfg.out_c,
+                            kernel_h=eff_kh, kernel_w=eff_kw,
+                            stride_h=eff_sh, stride_w=eff_sw,
+                            dilation_h=cfg.dilation_h, dilation_w=cfg.dilation_w,
+                            elem_size=elem_size,
+                            double_buffer=True,
+                            profile=profile,
+                        )
+                    except ValueError:
+                        tile = tile_sb
 
         cfg.tile_h = tile['tile_h']
         cfg.tile_w = tile['tile_w']
         cfg.tile_num_h = tile['tile_num_h']
         cfg.tile_num_w = tile['tile_num_w']
+        cfg.ifm_banks = tile.get('ifm_banks', 0)
+        eff_ifm, eff_ofm = profile.resolve_act_banks(cfg.ifm_banks)
         # Per-tile store preserves every spatial tile before bank-0 reuse.
         if tile.get('per_tile_store_en', False):
             cfg.sched_ctrl |= SCHED_CTRL_PER_TILE_STORE
@@ -2009,7 +2026,7 @@ def convert_model(model_path, calib_dir, input_path, output_path,
                 t_in = ((in_th * in_tw * cfg.in_c * elem_size + 3) // 4) * 4
                 need_in = t_in * (2 if cfg.op_type == OP_ELTWISE_ADD else 1)
                 t_out = th_c * tw_c * cfg.out_c * elem_size
-                if need_in <= half_ifm and t_out <= half_ofm:
+                if need_in <= (eff_ifm // 2) and t_out <= (eff_ofm // 2):
                     cfg.sched_ctrl |= SCHED_CTRL_DB_EN
         if cfg.sched_ctrl & SCHED_CTRL_DB_EN:
             db_count += 1

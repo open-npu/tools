@@ -58,6 +58,10 @@ SCHED_CTRL_FUSE_STRIP     = (1 << 5)   # bit[5]: firmware Conv->Pool NHWC strip 
 SCHED_CTRL_NO_AUTO_DB     = (1 << 6)   # bit[6]: firmware-only disable auto DB
 SCHED_CTRL_SUPER_BLOCK    = (1 << 7)   # bit[7]: RTL/firmware Conv1x1->DW3x3->Conv1x1 super-block
 
+# Hardware CSR REG_DMA_CTRL (0x118) elastic pool bits [11:8]
+DMA_CTRL_IFM_BANKS_SHIFT  = 8
+DMA_CTRL_IFM_BANKS_MASK   = (0xF << 8)
+
 # ─── Weight blob layouts (LayerConfig.wgt_layout) ───
 #
 # The 64-lane row engine consumes one K tap per cycle and needs that tap's
@@ -179,6 +183,7 @@ class LayerConfig:
     lut_i8: bytes = field(default_factory=lambda: bytes(256))
     lut_i16: bytes = field(default_factory=lambda: bytes(512))
     has_lut: bool = False
+    ifm_banks: int = 0            # 0=default (2x16KB=32KB), 1..4=explicit 16KB IFM banks
 
     def pack_fixed(self) -> bytes:
         """Pack the 62-byte fixed config portion."""
@@ -233,7 +238,7 @@ class LayerConfig:
         w8s(self.in_zp)        # 53
         w8(self.wgt_layout)    # 54: wgt_layout (0=OC-major, 1=K-major)
         w16(len(self.ch_params))  # 55: param_ch_count
-        w8(1 if self.has_lut else 0)  # 57: has_lut
+        w8((1 if self.has_lut else 0) | ((self.ifm_banks & 0xF) << 4))  # 57: bit0=has_lut, bits[7:4]=ifm_banks
         w8(1 if self.add_params else 0)  # 58: has_add
         w8s(self.residual_src)  # 59: residual_src (-1=none)
         w16s(self.input_src)    # 60: input_src (-1=previous layer)

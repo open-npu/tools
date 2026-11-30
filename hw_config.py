@@ -25,6 +25,34 @@ class HWConfig:
     has_lut: bool = True         # LUT activation support
     ext_bw_bytes: int = 4        # External DMA bus bandwidth (bytes/cycle: 4=32b, 8=64b, 16=128b)
     dma_bus_proto: str = 'wb'    # External DMA bus protocol ('wb' or 'axi4')
+    pool_bank_size: int = 16384  # Physical bank granularity in elastic IFM/OFM pool (16KB)
+    elastic_act_pool: bool = True  # Dynamically partition IFM+OFM pool across 16KB banks
+
+    def act_pool_splits(self):
+        """Return candidate (ifm_banks_code, ifm_bytes, ofm_bytes) tuples.
+
+        ifm_banks_code == 0 denotes the hardware default split (act_bank_size : ofm_bank_size)
+        and is listed first so ties preserve legacy 32KB:48KB encoding.
+        """
+        g = self.pool_bank_size
+        total = self.act_bank_size + self.ofm_bank_size
+        if (not self.elastic_act_pool or g <= 0
+                or (self.act_bank_size % g) != 0 or (self.ofm_bank_size % g) != 0
+                or total < 2 * g):
+            return [(0, self.act_bank_size, self.ofm_bank_size)]
+        n_banks = total // g
+        def_b = self.act_bank_size // g
+        order = [def_b] + [b for b in range(1, n_banks) if b != def_b]
+        return [(0 if b == def_b else b, b * g, (n_banks - b) * g) for b in order]
+
+    def resolve_act_banks(self, ifm_banks_code: int):
+        """Return (ifm_bytes, ofm_bytes) for an encoded ifm_banks_code (0 = default)."""
+        g = self.pool_bank_size
+        total = self.act_bank_size + self.ofm_bank_size
+        n_banks = total // g if g > 0 else 0
+        if (g > 0 and (total % g) == 0 and 1 <= ifm_banks_code < n_banks):
+            return (ifm_banks_code * g, (n_banks - ifm_banks_code) * g)
+        return (self.act_bank_size, self.ofm_bank_size)
 
     @property
     def dma_bus_width(self) -> int:
@@ -94,6 +122,7 @@ def hw_config_from_args(args) -> HWConfig:
             else (getattr(args, 'ext_bw', None) or DEFAULT_HW.ext_bw_bytes)
         ),
         dma_bus_proto=(getattr(args, 'dma_bus_proto', None) or DEFAULT_HW.dma_bus_proto),
+        elastic_act_pool=not getattr(args, 'no_elastic_pool', False),
     )
 
 
@@ -125,3 +154,5 @@ def add_hw_args(parser):
                      help='External DMA data bus width in bits (32, 64, or 128; default: 32)')
     grp.add_argument('--dma-bus-proto', type=str, choices=['wb', 'axi4'], default=None,
                      help='External DMA master protocol (wb or axi4; default: wb)')
+    grp.add_argument('--no-elastic-pool', action='store_true',
+                     help='Disable dynamic 16KB multi-bank IFM/OFM pool partitioning')

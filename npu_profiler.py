@@ -109,6 +109,7 @@ class LayerDesc:
     param_ch_count: int = 0
     has_lut: bool = False
     has_add: bool = False
+    ifm_banks: int = 0
     residual_src: int = -1
     input_src: int = -1
     dma_in_size: int = 0
@@ -180,6 +181,8 @@ class LayerProfile:
     # SRAM footprint
     ifm_used_bytes: int
     ofm_used_bytes: int
+    ifm_cap_bytes: int
+    ofm_cap_bytes: int
     wgt_used_bytes: int
     prm_used_bytes: int
     ifm_occ_pct: float
@@ -237,7 +240,9 @@ def parse_npu1_binary(path: str) -> List[LayerDesc]:
         post_ctrl, sched_ctrl = struct.unpack_from("<2B", b, 47)
         wgt_layout = b[54]
         param_ch_count = struct.unpack_from("<H", b, 55)[0]
-        has_lut = bool(b[57])
+        raw_57 = b[57]
+        has_lut = bool(raw_57 & 0x1)
+        ifm_banks = (raw_57 >> 4) & 0xF
         has_add = bool(b[58])
         residual_src = struct.unpack_from("<b", b, 59)[0]
         input_src = struct.unpack_from("<h", b, 60)[0]
@@ -265,7 +270,7 @@ def parse_npu1_binary(path: str) -> List[LayerDesc]:
             tile_h=th, tile_w=tw, tile_num_h=tnh, tile_num_w=tnw,
             post_ctrl=post_ctrl, sched_ctrl=sched_ctrl,
             wgt_layout=wgt_layout, param_ch_count=param_ch_count,
-            has_lut=has_lut, has_add=has_add,
+            has_lut=has_lut, has_add=has_add, ifm_banks=ifm_banks,
             residual_src=residual_src, input_src=input_src,
         ))
     return layers
@@ -310,11 +315,12 @@ def parse_metadata_json(path: str) -> List[LayerDesc]:
             tile_num_h=m.get("tile_num_h", 0),
             tile_num_w=m.get("tile_num_w", 0),
             post_ctrl=m.get("post_ctrl", 0),
-            sched_ctrl=m.get("sched_ctrl", 0),
+            sched_ctrl=m.get("sched_ctrl", 0) & 0xFF,
             wgt_layout=m.get("wgt_layout", 1),
             param_ch_count=m.get("dma_param_count", m.get("out_c", 0)),
             has_lut=bool(m.get("post_ctrl", 0) & (1 << 4)),
             has_add=(op_type == OP_ELTWISE_ADD),
+            ifm_banks=int(m.get("ifm_banks", (m.get("sched_ctrl", 0) >> 8) & 0xF)) & 0xF,
             residual_src=m.get("residual_src", -1),
             input_src=m.get("input_src", -1),
             dma_in_size=m.get("dma_in_size", 0),
@@ -547,11 +553,24 @@ def analyze_model(
             for k in range(s_lo, s_hi + 1):
                 soc_super_map[k] = (s_lo, s_hi)
 
+    untiled_swap = 0
     for i, d in enumerate(layers):
         eb = 2 if d.data_type == 1 else 1
         op_name = OP_NAMES.get(d.op_type, f"Op{d.op_type}")
         op_family = classify_op_family(d)
         out_px = d.out_h * d.out_w
+        p0_cap_b, p1_cap_b = (
+            hw.resolve_act_banks(d.ifm_banks)
+            if hasattr(hw, "resolve_act_banks")
+            else (hw.act_bank_size, hw.ofm_bank_size)
+        )
+        if (d.tile_h == 0 and (d.sched_ctrl & (SCHED_CTRL_FUSE_MID | SCHED_CTRL_FUSE_END))
+                and i not in soc_super_map):
+            untiled_swap ^= 1
+        else:
+            untiled_swap = 0
+        ifm_cap_b = p1_cap_b if untiled_swap else p0_cap_b
+        ofm_cap_b = p0_cap_b if untiled_swap else p1_cap_b
 
         # 1. Exact MACs & Ops
         if d.op_type in (OP_CONV2D, OP_FC):
@@ -817,10 +836,12 @@ def analyze_model(
             fusion_saved_bytes=fusion_saved,
             ifm_used_bytes=ifm_used_b,
             ofm_used_bytes=ofm_used_b,
+            ifm_cap_bytes=ifm_cap_b,
+            ofm_cap_bytes=ofm_cap_b,
             wgt_used_bytes=wgt_used_b,
             prm_used_bytes=prm_used_b,
-            ifm_occ_pct=min(100.0, (ifm_used_b / hw.act_bank_size) * 100.0),
-            ofm_occ_pct=min(100.0, (ofm_used_b / hw.ofm_bank_size) * 100.0),
+            ifm_occ_pct=min(100.0, (ifm_used_b / max(1, ifm_cap_b)) * 100.0),
+            ofm_occ_pct=min(100.0, (ofm_used_b / max(1, ofm_cap_b)) * 100.0),
             wgt_occ_pct=min(100.0, (wgt_used_b / hw.weight_buf_size) * 100.0),
             prm_occ_pct=min(100.0, (prm_used_b / hw.param_sram_size) * 100.0),
             tiled=tiled,
@@ -1338,10 +1359,11 @@ def render_png_dashboard(
     drw.rectangle([24, 20, 34, 132], fill=NV_GREEN)
     mode_tag = "RTL/SoC Hardware PMU + Roofline" if has_hw else "Offline Analytical + Roofline"
     drw.text((52, 34), f"OPEN-NPU NSIGHT PROFILER  —  {model_label}", font=fnt["h1"], fill=TXT)
+    pool_lbl = "80KB Elastic IFM/OFM" if getattr(hw, "elastic_act_pool", False) else "32/48 KB"
     drw.text(
         (52, 76),
         f"Mode: {mode_tag}   |   HW: {hw.mac_lanes} Dense MACs, {hw.dw_parallel_ch} DW, {PPU_LANES} PPU   |   "
-        f"SRAM: {hw.spad_total_kb} KB (32/48/80/12 KB)   |   Bus: {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz",
+        f"SRAM: {hw.spad_total_kb} KB ({pool_lbl} + 80/12 KB)   |   Bus: {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz",
         font=fnt["body"], fill=MUTED,
     )
 
@@ -1537,19 +1559,19 @@ def render_png_dashboard(
         leg_x += 104
     drw.text((leg_x + 6, ry0 + 6), "Bubble Size = Cycle% | Inside # = Layer ID", font=fnt["tiny"], fill=MUTED)
 
-    # ── Panel 3: 4-Bank On-Chip SRAM ("Cache") & Traffic Waterfall (Middle Left) ──
+    # ── Panel 3: On-Chip Elastic Activation Pool + WGT/PRM SRAM & Traffic Waterfall ──
     p3 = (24, 610, 1088, 1030)
-    card(*p3, "3. 4-BANK ON-CHIP SRAM ('CACHE') OCCUPANCY & DDR AMPLIFICATION")
+    card(*p3, "3. ON-CHIP SRAM (80KB ELASTIC 5x16K IFM/OFM POOL + WGT/PRM) & DDR TRAFFIC")
     sy = p3[1] + 62
     banks = [
-        ("IFM Bank (32 KB)", hw.act_bank_size, lambda p: p.ifm_used_bytes, lambda p: p.ifm_occ_pct, CYAN),
-        ("OFM Bank (48 KB)", hw.ofm_bank_size, lambda p: p.ofm_used_bytes, lambda p: p.ofm_occ_pct, NV_GREEN),
+        ("IFM Pool (16-64K)", hw.act_bank_size, lambda p: p.ifm_used_bytes, lambda p: p.ifm_occ_pct, CYAN),
+        ("OFM Pool (16-64K)", hw.ofm_bank_size, lambda p: p.ofm_used_bytes, lambda p: p.ofm_occ_pct, NV_GREEN),
         ("WGT Bank (80 KB)", hw.weight_buf_size, lambda p: p.wgt_used_bytes, lambda p: p.wgt_occ_pct, AMBER),
         ("PRM Bank (12 KB)", hw.param_sram_size, lambda p: p.prm_used_bytes, lambda p: p.prm_occ_pct, VIOLET),
     ]
-    for bname, bcap, ufn, ofn, bcol in banks:
+    for bname, _bcap, ufn, ofn, bcol in banks:
         act = [p for p in profiles if ufn(p) > 0]
-        pk_pct = min(100.0, 100.0 * max((ufn(p) for p in act), default=0) / bcap)
+        pk_pct = min(100.0, max((ofn(p) for p in act), default=0.0))
         av_pct = (sum(ofn(p) for p in act) / len(act)) if act else 0.0
         drw.text((p3[0] + 28, sy), bname, font=fnt["body"], fill=TXT)
         bx0, bx1 = p3[0] + 215, p3[2] - 255
@@ -1748,7 +1770,9 @@ def render_html_dashboard(
             f"<td class='num'>{100.0 * c / total_cycles:.1f}%</td>"
             f"<td class='num'>{dsol:.1f}%</td>"
             f"<td class='num'>{_fmt_bytes(p.total_ext_bytes)}</td>"
-            f"<td class='num'>{p.ifm_occ_pct:.0f}% / {p.ofm_occ_pct:.0f}% / {p.wgt_occ_pct:.0f}%</td>"
+            f"<td class='num' title='Pool split: {p.ifm_cap_bytes // 1024}K IFM / {p.ofm_cap_bytes // 1024}K OFM'>"
+            f"{p.ifm_occ_pct:.0f}% / {p.ofm_occ_pct:.0f}% / {p.wgt_occ_pct:.0f}% "
+            f"<span style='color:#8b949e;font-size:10px'>({p.ifm_cap_bytes // 1024}:{p.ofm_cap_bytes // 1024}K)</span></td>"
             f"<td class='num'>{p.num_tiles}</td>"
             f"<td>{_html.escape(p.fuse_tag)}</td>"
             f"<td><span class='tag'>{_html.escape(p.bound_regime)}</span></td></tr>"
@@ -1786,7 +1810,7 @@ def render_html_dashboard(
   #tip {{ position:fixed; display:none; background:#1f2937; border:1px solid #76b900; padding:8px 10px; border-radius:6px; font-size:12px; pointer-events:none; z-index:99; }}
 </style></head><body>
 <h1>Open-NPU Nsight-Style Interactive Profiler — {_html.escape(model_label)}</h1>
-<div class="sub">HW: {hw.mac_lanes} Dense MACs | {hw.dw_parallel_ch} DW | {PPU_LANES} PPU | {hw.spad_total_kb} KB 4-Bank SRAM | {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz | Mode: {'RTL HW PMU' if has_hw else 'Analytical Roofline'}</div>
+<div class="sub">HW: {hw.mac_lanes} Dense MACs | {hw.dw_parallel_ch} DW | {PPU_LANES} PPU | {hw.spad_total_kb} KB SRAM (80 KB Elastic 5x16K IFM/OFM Pool + 80 KB WGT + 12 KB PRM) | {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz | Mode: {'RTL HW PMU' if has_hw else 'Analytical Roofline'}</div>
 <div class="kpis">
   <div class="kpi"><div class="k">Active Cycles</div><div class="v">{total_cycles:,}</div></div>
   <div class="kpi"><div class="k">Latency / FPS</div><div class="v" style="color:#76b900">{lat_ms:.2f} ms ({1000.0 / max(1e-6, lat_ms):.1f} FPS)</div></div>

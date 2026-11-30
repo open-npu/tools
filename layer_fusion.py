@@ -363,6 +363,21 @@ def _lf_set(obj, key, val):
         obj[key] = val
 
 
+def _lf_set_ifm_banks(obj, banks_code: int):
+    b = int(banks_code) & 0xF
+    if hasattr(obj, 'ifm_banks'):
+        obj.ifm_banks = b
+    elif isinstance(obj, dict):
+        obj['ifm_banks'] = b
+        obj['sched_ctrl'] = (int(obj.get('sched_ctrl', 0)) & ~0xF00) | (b << 8)
+
+
+def _lf_splits(profile: HWConfig):
+    if hasattr(profile, 'act_pool_splits'):
+        return profile.act_pool_splits()
+    return [(0, profile.act_bank_size, profile.ofm_bank_size)]
+
+
 def _collect_referenced(layers, must_store_indices=None) -> set:
     ref = set(must_store_indices or ())
     for lyr in layers:
@@ -477,13 +492,15 @@ def apply_super_block_fusion(layers, profile: HWConfig = None,
 
         # Skip blocks that fit completely untiled in SRAM (handled with zero halo
         # by apply_untiled_sram_fusion).
+        p0_untiled = max(h * w * in_c, h * w * mid_c)
+        p1_untiled = max(h * w * mid_c, (2 if has_add else 1) * h * w * out_c)
+        splits = _lf_splits(profile)
         all_untiled = (
             int(_lf_get(a, 'tile_h', 0)) == 0
             and int(_lf_get(b, 'tile_h', 0)) == 0
             and int(_lf_get(c, 'tile_h', 0)) == 0
             and (not has_add or int(_lf_get(d, 'tile_h', 0)) == 0)
-            and max(h * w * in_c, h * w * mid_c,
-                    (2 if has_add else 1) * h * w * out_c) <= untiled_cap
+            and any(p0_untiled <= ib and p1_untiled <= ob for _, ib, ob in splits)
         )
         if all_untiled:
             i += 1
@@ -499,38 +516,40 @@ def apply_super_block_fusion(layers, profile: HWConfig = None,
             i += 1
             continue
 
-        # Search optimal (th, tw) satisfying S_SUPER_VALIDATE IFM/OFM caps
+        # Search optimal (th, tw, ifm_banks) satisfying S_SUPER_VALIDATE IFM/OFM caps
         best_cost = None
         best_hw = None
-        for th in range(1, h + 1):
-            tiles_h = (h + th - 1) // th
-            if (tiles_h - 1) * th >= h:
-                continue
-            for tw in range(1, w + 1):
-                tiles_w = (w + tw - 1) // tw
-                if (tiles_w - 1) * tw >= w:
+        for cand_b, cand_ifm_b, cand_ofm_b in splits:
+            non_def = 0 if cand_b == 0 else 1
+            for th in range(1, h + 1):
+                tiles_h = (h + th - 1) // th
+                if (tiles_h - 1) * th >= h:
                     continue
-                s2_out_aligned = ((th * tw * out_c + 3) // 4) * 4
-                ifm_peak = max((th + 2) * (tw + 2) * in_c,
-                               th * tw * mid_c,
-                               th * tw * out_c if has_add else 0)
-                ofm_peak = max((th + 2) * (tw + 2) * mid_c,
-                               (2 * s2_out_aligned) if has_add else (th * tw * out_c))
-                if ifm_peak > ifm_bytes or ofm_peak > ofm_bytes:
-                    break  # both peaks grow monotonically with tw
-                ntiles = tiles_h * tiles_w
-                halo_pixels = ntiles * (th + 2) * (tw + 2)
-                dma_rows = ntiles * (th + 2)
-                cost = (ntiles, halo_pixels, dma_rows, abs(th - tw))
-                if best_cost is None or cost < best_cost:
-                    best_cost = cost
-                    best_hw = (th, tw, tiles_h, tiles_w)
+                for tw in range(1, w + 1):
+                    tiles_w = (w + tw - 1) // tw
+                    if (tiles_w - 1) * tw >= w:
+                        continue
+                    s2_out_aligned = ((th * tw * out_c + 3) // 4) * 4
+                    ifm_peak = max((th + 2) * (tw + 2) * in_c,
+                                   th * tw * mid_c,
+                                   th * tw * out_c if has_add else 0)
+                    ofm_peak = max((th + 2) * (tw + 2) * mid_c,
+                                   (2 * s2_out_aligned) if has_add else (th * tw * out_c))
+                    if ifm_peak > cand_ifm_b or ofm_peak > cand_ofm_b:
+                        break  # both peaks grow monotonically with tw
+                    ntiles = tiles_h * tiles_w
+                    halo_pixels = ntiles * (th + 2) * (tw + 2)
+                    dma_rows = ntiles * (th + 2)
+                    cost = (ntiles, halo_pixels, dma_rows, abs(th - tw), non_def)
+                    if best_cost is None or cost < best_cost:
+                        best_cost = cost
+                        best_hw = (th, tw, tiles_h, tiles_w, cand_b)
 
         if best_hw is None:
             i += 1
             continue
 
-        th, tw, nh, nw = best_hw
+        th, tw, nh, nw, best_b = best_hw
         members = (a, b, c, d) if has_add else (a, b, c)
         for idx_sub, x in enumerate(members):
             _lf_set(x, 'tile_h', th)
@@ -542,6 +561,7 @@ def apply_super_block_fusion(layers, profile: HWConfig = None,
             if idx_sub == 0 or (has_add and idx_sub == 3):
                 sched |= _SUPER_BLOCK
             _lf_set(x, 'sched_ctrl', sched)
+            _lf_set_ifm_banks(x, best_b)
             if isinstance(x, dict):
                 x['store_mode'] = 1
                 kh_sub = 1 if idx_sub == 3 else int(x['kernel_h'])
@@ -614,10 +634,12 @@ def compute_conv_pool_strip_params(conv, pool, profile: HWConfig = None):
         return None
 
     # Skip pairs that already fit completely untiled in SRAM
+    splits = _lf_splits(profile)
+    p0_full = max(in_h * in_w * in_c, pool_out_h * pool_out_w * pool_out_c)
+    p1_full = out_h * out_w * out_c
     if (int(_lf_get(conv, 'tile_h', 0)) == 0
             and int(_lf_get(pool, 'tile_h', 0)) == 0
-            and max(in_h * in_w * in_c, out_h * out_w * out_c,
-                    pool_out_h * pool_out_w * pool_out_c) <= untiled_cap):
+            and any(p0_full <= ib and p1_full <= ob for _, ib, ob in splits)):
         return None
 
     kh = int(_lf_get(conv, 'kernel_h', 1))
@@ -632,21 +654,32 @@ def compute_conv_pool_strip_params(conv, pool, profile: HWConfig = None):
     if int(_lf_get(conv, 'wgt_per_oc_words', 0)) != 0:
         return None
 
-    pool_strip_h = 0
-    for cand in range(1, pool_out_h + 1):
-        prod_h = min(out_h, (cand - 1) * pool_sh + pool_h)
-        conv_in_h = min(in_h, (prod_h - 1) * sh + kh_eff)
-        conv_in_bytes = conv_in_h * in_w * in_c
-        prod_bytes = prod_h * out_w * out_c
-        pool_out_bytes = cand * pool_out_w * pool_out_c
-        if (conv_in_bytes > ifm_bytes
-                or prod_bytes > ofm_bytes
-                or pool_out_bytes > ifm_bytes):
-            break
-        pool_strip_h = cand
+    best_strip = None
+    best_cost = None
+    for cand_b, cand_ifm_b, cand_ofm_b in splits:
+        cand_psh = 0
+        for cand in range(1, pool_out_h + 1):
+            prod_h = min(out_h, (cand - 1) * pool_sh + pool_h)
+            conv_in_h = min(in_h, (prod_h - 1) * sh + kh_eff)
+            conv_in_bytes = conv_in_h * in_w * in_c
+            prod_bytes = prod_h * out_w * out_c
+            pool_out_bytes = cand * pool_out_w * pool_out_c
+            if (conv_in_bytes > cand_ifm_b
+                    or prod_bytes > cand_ofm_b
+                    or pool_out_bytes > cand_ifm_b):
+                break
+            cand_psh = cand
+        if cand_psh == 0:
+            continue
+        sc = (pool_out_h + cand_psh - 1) // cand_psh
+        cost = (sc, -cand_psh, 0 if cand_b == 0 else 1)
+        if best_cost is None or cost < best_cost:
+            best_cost = cost
+            best_strip = (cand_psh, cand_b)
 
-    if pool_strip_h == 0:
+    if best_strip is None:
         return None
+    pool_strip_h, best_b = best_strip
 
     producer_h = min(out_h, (pool_strip_h - 1) * pool_sh + pool_h)
     strip_count = (pool_out_h + pool_strip_h - 1) // pool_strip_h
@@ -661,7 +694,7 @@ def compute_conv_pool_strip_params(conv, pool, profile: HWConfig = None):
     if reload_cost + halo_cost >= int(1.5 * inter_bytes):
         return None
 
-    return (pool_strip_h, producer_h, strip_count)
+    return (pool_strip_h, producer_h, strip_count, best_b)
 
 
 def apply_conv_pool_strip_fusion(layers, profile: HWConfig = None,
@@ -705,8 +738,10 @@ def apply_conv_pool_strip_fusion(layers, profile: HWConfig = None,
             i += 1
             continue
 
-        pool_strip_h, producer_h, strip_count = params
+        pool_strip_h, producer_h, strip_count, best_b = params
         _lf_set(conv, 'sched_ctrl', c_sched | _FUSE_STRIP)
+        _lf_set_ifm_banks(conv, best_b)
+        _lf_set_ifm_banks(pool, best_b)
         if stamp_firmware_fields:
             _lf_set(conv, 'tile_h', producer_h)
             _lf_set(conv, 'tile_w', int(_lf_get(conv, 'out_w')))
@@ -724,10 +759,27 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
     """Fuse maximal chains of untiled layers through IFM/OFM SRAM role swap."""
     if profile is None:
         profile = DEFAULT_HW
-    cap_bytes = min(profile.act_bank_size, profile.ofm_bank_size)
+    splits = _lf_splits(profile)
     referenced = _collect_referenced(layers, must_store_indices)
 
-    def _can_link(k: int) -> bool:
+    def _is_slice_stream_layer(lyr) -> bool:
+        op = int(_lf_get(lyr, 'op_type', -1))
+        if int(_lf_get(lyr, 'tile_h', 0)) != 0:
+            return False
+        eb = 2 if int(_lf_get(lyr, 'data_type', 0)) else 1
+        in_b = int(_lf_get(lyr, 'in_h')) * int(_lf_get(lyr, 'in_w')) * int(_lf_get(lyr, 'in_c')) * eb
+        if in_b <= profile.act_bank_size:
+            return False
+        if op == 1:
+            return (int(_lf_get(lyr, 'kernel_h', 1)) == int(_lf_get(lyr, 'in_h'))
+                    and int(_lf_get(lyr, 'kernel_w', 1)) == int(_lf_get(lyr, 'in_w'))
+                    and int(_lf_get(lyr, 'out_h')) == 1 and int(_lf_get(lyr, 'out_w')) == 1)
+        if op == 3:
+            gp = int(_lf_get(lyr, 'global_pool', 0)) if hasattr(lyr, 'global_pool') else ((int(_lf_get(lyr, 'pool_cfg', 0)) >> 20) & 1)
+            return bool(gp)
+        return False
+
+    def _pair_topo_ok(k: int) -> bool:
         prod, cons = layers[k], layers[k + 1]
         if k in referenced:
             return False
@@ -757,30 +809,56 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
         c_dt = int(_lf_get(cons, 'data_type', 0))
         if p_dt != c_dt:
             return False
-        eb = 2 if p_dt else 1
         p_oh, p_ow, p_oc = int(_lf_get(prod, 'out_h')), int(_lf_get(prod, 'out_w')), int(_lf_get(prod, 'out_c'))
         c_ih, c_iw, c_ic = int(_lf_get(cons, 'in_h')), int(_lf_get(cons, 'in_w')), int(_lf_get(cons, 'in_c'))
         shape_match = ((p_oh, p_ow, p_oc) == (c_ih, c_iw, c_ic)
                        or (c_op == 2 and c_ih == 1 and c_iw == 1 and p_oh * p_ow * p_oc == c_ic))
-        if not shape_match:
-            return False
-        p_in_b = int(_lf_get(prod, 'in_h')) * int(_lf_get(prod, 'in_w')) * int(_lf_get(prod, 'in_c')) * eb
-        p_out_b = p_oh * p_ow * p_oc * eb
-        c_in_b = c_ih * c_iw * c_ic * eb
-        c_out_b = int(_lf_get(cons, 'out_h')) * int(_lf_get(cons, 'out_w')) * int(_lf_get(cons, 'out_c')) * eb
-        if max(p_in_b, p_out_b, c_in_b, c_out_b) > cap_bytes:
-            return False
-        return True
+        return shape_match
+
+    def _pick_chain_split(start_i: int, end_i: int):
+        p0_peak = 0
+        p1_peak = 0
+        has_ss = False
+        for k in range(start_i, end_i + 1):
+            lyr = layers[k]
+            eb = 2 if int(_lf_get(lyr, 'data_type', 0)) else 1
+            in_b = int(_lf_get(lyr, 'in_h')) * int(_lf_get(lyr, 'in_w')) * int(_lf_get(lyr, 'in_c')) * eb
+            out_b = int(_lf_get(lyr, 'out_h')) * int(_lf_get(lyr, 'out_w')) * int(_lf_get(lyr, 'out_c')) * eb
+            if _is_slice_stream_layer(lyr):
+                if k != start_i or out_b > 4096:
+                    return None
+                has_ss = True
+            if (k - start_i) % 2 == 0:
+                if not _is_slice_stream_layer(lyr):
+                    p0_peak = max(p0_peak, in_b)
+                p1_peak = max(p1_peak, out_b if not _is_slice_stream_layer(lyr) else (profile.ofm_bank_size - 4096 + out_b))
+            else:
+                p1_peak = max(p1_peak, in_b if not has_ss or k != start_i + 1 else (profile.ofm_bank_size - 4096 + in_b))
+                p0_peak = max(p0_peak, out_b)
+        for cand_b, cand_ifm_b, cand_ofm_b in splits:
+            if has_ss and cand_b != 0:
+                continue
+            if p0_peak <= cand_ifm_b and p1_peak <= cand_ofm_b:
+                return cand_b
+        return None
 
     chains = []
     n = len(layers)
     i = 0
     while i + 1 < n:
-        if not _can_link(i):
+        if not _pair_topo_ok(i):
+            i += 1
+            continue
+        chain_b = _pick_chain_split(i, i + 1)
+        if chain_b is None:
             i += 1
             continue
         end = i + 1
-        while end + 1 < n and _can_link(end):
+        while end + 1 < n and _pair_topo_ok(end):
+            nxt_b = _pick_chain_split(i, end + 1)
+            if nxt_b is None:
+                break
+            chain_b = nxt_b
             end += 1
         for k in range(i, end + 1):
             sched = int(_lf_get(layers[k], 'sched_ctrl', 0)) & ~(_FUSE_START | _FUSE_MID | _FUSE_END)
@@ -791,6 +869,7 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
             else:
                 sched |= _FUSE_MID
             _lf_set(layers[k], 'sched_ctrl', sched)
+            _lf_set_ifm_banks(layers[k], chain_b)
         chains.append(tuple(range(i, end + 1)))
         i = end + 1
 
