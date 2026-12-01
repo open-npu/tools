@@ -110,6 +110,7 @@ class LayerDesc:
     has_lut: bool = False
     has_add: bool = False
     ifm_banks: int = 0
+    wgt_banks: int = 0
     residual_src: int = -1
     input_src: int = -1
     dma_in_size: int = 0
@@ -242,6 +243,8 @@ def parse_npu1_binary(path: str) -> List[LayerDesc]:
         param_ch_count = struct.unpack_from("<H", b, 55)[0]
         raw_57 = b[57]
         has_lut = bool(raw_57 & 0x1)
+        wgt_code = (raw_57 >> 1) & 0x7
+        wgt_banks = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 7, 7: 8}[wgt_code]
         ifm_banks = (raw_57 >> 4) & 0xF
         has_add = bool(b[58])
         residual_src = struct.unpack_from("<b", b, 59)[0]
@@ -270,7 +273,8 @@ def parse_npu1_binary(path: str) -> List[LayerDesc]:
             tile_h=th, tile_w=tw, tile_num_h=tnh, tile_num_w=tnw,
             post_ctrl=post_ctrl, sched_ctrl=sched_ctrl,
             wgt_layout=wgt_layout, param_ch_count=param_ch_count,
-            has_lut=has_lut, has_add=has_add, ifm_banks=ifm_banks,
+            has_lut=has_lut, has_add=has_add,
+            ifm_banks=ifm_banks, wgt_banks=wgt_banks,
             residual_src=residual_src, input_src=input_src,
         ))
     return layers
@@ -321,6 +325,7 @@ def parse_metadata_json(path: str) -> List[LayerDesc]:
             has_lut=bool(m.get("post_ctrl", 0) & (1 << 4)),
             has_add=(op_type == OP_ELTWISE_ADD),
             ifm_banks=int(m.get("ifm_banks", (m.get("sched_ctrl", 0) >> 8) & 0xF)) & 0xF,
+            wgt_banks=int(m.get("wgt_banks", (m.get("sched_ctrl", 0) >> 12) & 0xF)) & 0xF,
             residual_src=m.get("residual_src", -1),
             input_src=m.get("input_src", -1),
             dma_in_size=m.get("dma_in_size", 0),
@@ -559,10 +564,10 @@ def analyze_model(
         op_name = OP_NAMES.get(d.op_type, f"Op{d.op_type}")
         op_family = classify_op_family(d)
         out_px = d.out_h * d.out_w
-        p0_cap_b, p1_cap_b = (
-            hw.resolve_act_banks(d.ifm_banks)
-            if hasattr(hw, "resolve_act_banks")
-            else (hw.act_bank_size, hw.ofm_bank_size)
+        p0_cap_b, p1_cap_b, wgt_cap_b = (
+            hw.resolve_pool_banks(d.ifm_banks, d.wgt_banks)
+            if hasattr(hw, "resolve_pool_banks")
+            else (*hw.resolve_act_banks(d.ifm_banks), hw.weight_buf_size)
         )
         if (d.tile_h == 0 and (d.sched_ctrl & (SCHED_CTRL_FUSE_MID | SCHED_CTRL_FUSE_END))
                 and i not in soc_super_map):
@@ -669,20 +674,19 @@ def analyze_model(
             oc_groups = math.ceil(d.out_c / hw.mac_lanes)
             lane_occ_pct = (d.out_c / (oc_groups * hw.mac_lanes)) * 100.0 if oc_groups else 100.0
             wgt_per_oc = d.in_c * d.kernel_h * d.kernel_w * eb
-            if raw_wgt <= hw.weight_buf_size:
+            if raw_wgt <= wgt_cap_b:
                 wgt_used_b = raw_wgt
                 wgt_reloads = 1
             else:
-                # Reload per OC group; if spatially tiled AND wgt > 80KB, reloads per spatial tile!
                 grp_ch = hw.mac_lanes
-                while grp_ch > 1 and grp_ch * wgt_per_oc > hw.weight_buf_size:
+                while grp_ch > 1 and grp_ch * wgt_per_oc > wgt_cap_b:
                     grp_ch //= 2
-                wgt_used_b = min(hw.weight_buf_size, grp_ch * wgt_per_oc)
+                wgt_used_b = min(wgt_cap_b, grp_ch * wgt_per_oc)
                 wgt_reloads = num_tiles if tiled else 1
         elif d.op_type == OP_DW_CONV:
             oc_groups = math.ceil(d.out_c / hw.dw_parallel_ch)
             lane_occ_pct = (d.out_c / (oc_groups * hw.dw_parallel_ch)) * 100.0 if oc_groups else 100.0
-            wgt_used_b = min(raw_wgt, hw.weight_buf_size)
+            wgt_used_b = min(raw_wgt, wgt_cap_b)
             wgt_reloads = 1
         else:
             oc_groups = math.ceil(d.out_c / PPU_LANES)
@@ -711,7 +715,7 @@ def analyze_model(
                     dk.out_c if dk.op_type in (OP_CONV2D, OP_DW_CONV, OP_FC) else 0
                 )
                 co_prm += pchk * PHYSICAL_PARAM_BYTES_PER_CH + (8 if dk.has_add else 0)
-            wgt_used_b = min(hw.weight_buf_size, max(wgt_used_b, co_wgt))
+            wgt_used_b = min(wgt_cap_b, max(wgt_used_b, co_wgt))
             prm_used_b = min(hw.param_sram_size, max(prm_used_b, co_prm))
 
         # Actual external DDR traffic
@@ -842,7 +846,7 @@ def analyze_model(
             prm_used_bytes=prm_used_b,
             ifm_occ_pct=min(100.0, (ifm_used_b / max(1, ifm_cap_b)) * 100.0),
             ofm_occ_pct=min(100.0, (ofm_used_b / max(1, ofm_cap_b)) * 100.0),
-            wgt_occ_pct=min(100.0, (wgt_used_b / hw.weight_buf_size) * 100.0),
+            wgt_occ_pct=min(100.0, (wgt_used_b / max(1, wgt_cap_b)) * 100.0),
             prm_occ_pct=min(100.0, (prm_used_b / hw.param_sram_size) * 100.0),
             tiled=tiled,
             num_tiles=num_tiles,

@@ -25,34 +25,97 @@ class HWConfig:
     has_lut: bool = True         # LUT activation support
     ext_bw_bytes: int = 4        # External DMA bus bandwidth (bytes/cycle: 4=32b, 8=64b, 16=128b)
     dma_bus_proto: str = 'wb'    # External DMA bus protocol ('wb' or 'axi4')
-    pool_bank_size: int = 16384  # Physical bank granularity in elastic IFM/OFM pool (16KB)
-    elastic_act_pool: bool = True  # Dynamically partition IFM+OFM pool across 16KB banks
+    pool_bank_size: int = 16384  # Physical bank granularity in unified SRAM pool (16KB)
+    elastic_act_pool: bool = True  # Dynamically partition IFM+OFM across 16KB banks
+    elastic_wgt_pool: bool = True  # Dynamically share 16KB banks between IFM/OFM and WGT
 
-    def act_pool_splits(self):
-        """Return candidate (ifm_banks_code, ifm_bytes, ofm_bytes) tuples.
+    def _pool_aligned(self) -> bool:
+        g = self.pool_bank_size
+        return (g > 0
+                and (self.act_bank_size % g) == 0
+                and (self.ofm_bank_size % g) == 0
+                and (self.weight_buf_size % g) == 0
+                and (self.act_bank_size + self.ofm_bank_size + self.weight_buf_size) >= 3 * g)
 
-        ifm_banks_code == 0 denotes the hardware default split (act_bank_size : ofm_bank_size)
-        and is listed first so ties preserve legacy 32KB:48KB encoding.
+    def resolve_pool_banks(self, ifm_banks_code: int = 0, wgt_banks_code: int = 0):
+        """Return (ifm_bytes, ofm_bytes, wgt_bytes) matching npu_top.v guardrails."""
+        if not self._pool_aligned():
+            return (self.act_bank_size, self.ofm_bank_size, self.weight_buf_size)
+        g = self.pool_bank_size
+        total = self.act_bank_size + self.ofm_bank_size + self.weight_buf_size
+        n_pool = total // g
+        def_w = self.weight_buf_size // g
+        def_i = self.act_bank_size // g
+
+        if (not self.elastic_wgt_pool or wgt_banks_code <= 0
+                or (wgt_banks_code + 2) > n_pool):
+            wb = def_w
+        else:
+            wb = int(wgt_banks_code)
+
+        act_avail = n_pool - wb
+        def_i_clip = def_i if def_i < act_avail else max(1, act_avail // 2)
+        if (not self.elastic_act_pool or ifm_banks_code <= 0
+                or ifm_banks_code >= act_avail):
+            ib = def_i_clip
+        else:
+            ib = int(ifm_banks_code)
+        ob = act_avail - ib
+        return (ib * g, ob * g, wb * g)
+
+    def resolve_act_banks(self, ifm_banks_code: int, wgt_banks_code: int = 0):
+        """Return (ifm_bytes, ofm_bytes) for encoded (ifm_banks_code, wgt_banks_code)."""
+        ib, ob, _ = self.resolve_pool_banks(ifm_banks_code, wgt_banks_code)
+        return (ib, ob)
+
+    def resolve_wgt_bytes(self, wgt_banks_code: int = 0) -> int:
+        """Return active weight SRAM capacity in bytes for wgt_banks_code (0 = default)."""
+        return self.resolve_pool_banks(0, wgt_banks_code)[2]
+
+    def act_pool_splits(self, wgt_banks_code: int = 0):
+        """Return candidate (ifm_banks_code, ifm_bytes, ofm_bytes) tuples for a given wgt_banks_code.
+
+        When wgt_banks_code == 0, ifm_banks_code == 0 denotes the hardware default split
+        and is listed first so ties preserve legacy 32KB:48KB:80KB encoding.
         """
-        g = self.pool_bank_size
-        total = self.act_bank_size + self.ofm_bank_size
-        if (not self.elastic_act_pool or g <= 0
-                or (self.act_bank_size % g) != 0 or (self.ofm_bank_size % g) != 0
-                or total < 2 * g):
+        if not self._pool_aligned():
             return [(0, self.act_bank_size, self.ofm_bank_size)]
-        n_banks = total // g
-        def_b = self.act_bank_size // g
-        order = [def_b] + [b for b in range(1, n_banks) if b != def_b]
-        return [(0 if b == def_b else b, b * g, (n_banks - b) * g) for b in order]
-
-    def resolve_act_banks(self, ifm_banks_code: int):
-        """Return (ifm_bytes, ofm_bytes) for an encoded ifm_banks_code (0 = default)."""
         g = self.pool_bank_size
-        total = self.act_bank_size + self.ofm_bank_size
-        n_banks = total // g if g > 0 else 0
-        if (g > 0 and (total % g) == 0 and 1 <= ifm_banks_code < n_banks):
-            return (ifm_banks_code * g, (n_banks - ifm_banks_code) * g)
-        return (self.act_bank_size, self.ofm_bank_size)
+        _, _, wgt_b = self.resolve_pool_banks(0, wgt_banks_code)
+        total = self.act_bank_size + self.ofm_bank_size + self.weight_buf_size
+        act_avail = (total - wgt_b) // g
+        def_i = self.act_bank_size // g
+        def_i_clip = def_i if def_i < act_avail else max(1, act_avail // 2)
+        if not self.elastic_act_pool or act_avail < 2:
+            return [(0, def_i_clip * g, (act_avail - def_i_clip) * g)]
+        order = [def_i_clip] + [b for b in range(1, act_avail) if b != def_i_clip]
+        use_zero_def = (wgt_banks_code == 0 and def_i_clip == def_i)
+        return [(0 if (use_zero_def and b == def_i) else b,
+                 b * g, (act_avail - b) * g) for b in order]
+
+    def candidate_wgt_banks(self, raw_wgt_bytes: int, op_type: str = 'conv') -> list:
+        """Return candidate wgt_banks_code values (0 = default 5 banks listed first)."""
+        if not self.elastic_wgt_pool or not self._pool_aligned():
+            return [0]
+        g = self.pool_bank_size
+        total = self.act_bank_size + self.ofm_bank_size + self.weight_buf_size
+        n_pool = total // g
+        def_w = self.weight_buf_size // g
+        max_w = n_pool - 2  # keep at least 2 banks (1 IFM + 1 OFM) for activations
+        cands = [0]
+        if op_type in ('pool', 'add', 'resize', 'concat') or raw_wgt_bytes <= 0:
+            for wb in range(1, def_w):
+                if wb <= 8:
+                    cands.append(wb)
+        elif raw_wgt_bytes <= (def_w - 1) * g:
+            min_wb = max(1, (raw_wgt_bytes + g - 1) // g)
+            for wb in range(min_wb, def_w):
+                if wb <= 8:
+                    cands.append(wb)
+        elif raw_wgt_bytes > def_w * g:
+            for wb in range(def_w + 1, min(max_w, 8) + 1):
+                cands.append(wb)
+        return cands
 
     @property
     def dma_bus_width(self) -> int:

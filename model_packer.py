@@ -85,6 +85,24 @@ WGT_LAYOUT_K_MAJOR = 1
 
 MAC_LANES = 64  # mirrors `MAC_LANES in rtl/include/npu_defines.vh
 
+# 3-bit weight partition encoding in LayerConfig byte 57 bits[3:1]:
+#   code 0 -> hardware default (5 x 16 KB = 80 KB)
+#   code 1..4 -> 1..4 banks (16..64 KB)
+#   code 5..7 -> 6..8 banks (96..128 KB)
+WGT_CODE_TO_BANKS = {0: 5, 1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 7, 7: 8}
+WGT_BANKS_TO_CODE = {0: 0, 5: 0, 1: 1, 2: 2, 3: 3, 4: 4, 6: 5, 7: 6, 8: 7}
+
+
+def encode_wgt_banks_code(wgt_banks: int) -> int:
+    """Encode CSR wgt_banks (0=default 5, or 1..8) into 3-bit NPU1 code."""
+    return WGT_BANKS_TO_CODE.get(int(wgt_banks), 0)
+
+
+def decode_wgt_banks_code(code: int) -> int:
+    """Decode 3-bit NPU1 code into CSR wgt_banks (0=default 5, or 1..8 explicit)."""
+    c = int(code) & 0x7
+    return 0 if c == 0 else WGT_CODE_TO_BANKS[c]
+
 
 @dataclass
 class PerChannelParam:
@@ -183,7 +201,8 @@ class LayerConfig:
     lut_i8: bytes = field(default_factory=lambda: bytes(256))
     lut_i16: bytes = field(default_factory=lambda: bytes(512))
     has_lut: bool = False
-    ifm_banks: int = 0            # 0=default (2x16KB=32KB), 1..4=explicit 16KB IFM banks
+    ifm_banks: int = 0            # 0=default (2x16KB=32KB), 1..8=explicit 16KB IFM banks
+    wgt_banks: int = 0            # 0=default (5x16KB=80KB), 1..8=explicit 16KB WGT banks
 
     def pack_fixed(self) -> bytes:
         """Pack the 62-byte fixed config portion."""
@@ -238,7 +257,10 @@ class LayerConfig:
         w8s(self.in_zp)        # 53
         w8(self.wgt_layout)    # 54: wgt_layout (0=OC-major, 1=K-major)
         w16(len(self.ch_params))  # 55: param_ch_count
-        w8((1 if self.has_lut else 0) | ((self.ifm_banks & 0xF) << 4))  # 57: bit0=has_lut, bits[7:4]=ifm_banks
+        wgt_code = encode_wgt_banks_code(self.wgt_banks)
+        w8((1 if self.has_lut else 0)
+           | ((wgt_code & 0x7) << 1)
+           | ((self.ifm_banks & 0xF) << 4))  # 57: bit0=has_lut, bits[3:1]=wgt_code, bits[7:4]=ifm_banks
         w8(1 if self.add_params else 0)  # 58: has_add
         w8s(self.residual_src)  # 59: residual_src (-1=none)
         w16s(self.input_src)    # 60: input_src (-1=previous layer)

@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model_packer import (
     MAC_LANES,
     WGT_LAYOUT_OC_MAJOR, WGT_LAYOUT_K_MAJOR,
-    conv_weights_to_blob, dw_weights_to_blob,
+    conv_weights_to_blob, conv_weights_from_blob, dw_weights_to_blob,
     LayerConfig, PerChannelParam, AddParam, pack_model,
     OP_CONV2D, OP_DW_CONV, OP_FC, OP_POOLING, OP_ELTWISE_ADD, OP_RESIZE, OP_CONCAT,
     POST_BIAS_EN, POST_ZP_EN, POST_RELU_EN, POST_RELU6_EN, POST_INT16_OUT,
@@ -567,19 +567,22 @@ def pick_wgt_layout(cfg, profile, bits):
     if k_depth == 0:
         return WGT_LAYOUT_OC_MAJOR
     one_oc = k_depth * elem
-    if one_oc > profile.weight_buf_size:
+    max_wgt_buf = (profile.resolve_wgt_bytes(8)
+                   if hasattr(profile, 'resolve_wgt_bytes') else profile.weight_buf_size)
+    if one_oc > max_wgt_buf:
         raise ValueError(
             f"Dense K vector ({one_oc} bytes per output channel) exceeds "
-            f"the {profile.weight_buf_size}-byte row weight buffer")
+            f"the {max_wgt_buf}-byte row weight buffer")
     return WGT_LAYOUT_K_MAJOR
 
 
-def row_group_channels(cfg, profile, bits):
-    """Widest power-of-two dense output group that fits weight SRAM."""
+def row_group_channels(cfg, profile, bits, wgt_bytes_override=None):
+    """Widest power-of-two dense output group that fits active weight SRAM."""
     elem = 2 if bits == 16 else 1
     k_depth = cfg.kernel_h * cfg.kernel_w * cfg.in_c
+    cap = wgt_bytes_override if wgt_bytes_override is not None else profile.weight_buf_size
     for channels in (64, 32, 16, 8, 4, 2, 1):
-        if channels * k_depth * elem <= profile.weight_buf_size:
+        if channels * k_depth * elem <= cap:
             return channels
     return 0
 
@@ -1416,7 +1419,7 @@ def convert_model(model_path, calib_dir, input_path, output_path,
             else:
                 # Conv weight: ONNX [OC,IC,KH,KW] → NPU [OC,KH,KW,IC]
                 w_npu = weight_q.transpose(0, 2, 3, 1)
-                lanes = (row_group_channels(cfg, profile, bits)
+                lanes = (max(1, row_group_channels(cfg, profile, bits))
                          if cfg.wgt_layout == WGT_LAYOUT_K_MAJOR else MAC_LANES)
                 weight_blobs.append(
                     conv_weights_to_blob(w_npu, cfg.wgt_layout, lanes=lanes))
@@ -1721,7 +1724,7 @@ def convert_model(model_path, calib_dir, input_path, output_path,
 
             # FC is a 1x1 dense convolution on the row.
             w_npu = weight_q.reshape(out_c, 1, 1, in_c)
-            lanes = (row_group_channels(cfg, profile, bits)
+            lanes = (max(1, row_group_channels(cfg, profile, bits))
                      if cfg.wgt_layout == WGT_LAYOUT_K_MAJOR else MAC_LANES)
             weight_blobs.append(
                 conv_weights_to_blob(w_npu, cfg.wgt_layout, lanes=lanes))
@@ -1962,11 +1965,8 @@ def convert_model(model_path, calib_dir, input_path, output_path,
 
         # Converged DB re-tiling: shrink oversized tiles for layers > 0 when
         # single-OC-group compute can overlap ping/pong prefetch and background
-        # per-tile store. First check if an elastic pool split already fits
+        # per-tile store. First check if a 3-way pool split already fits
         # (th_sb, tw_sb) in ping/pong halves without shrinking the tile at all.
-        splits = profile.act_pool_splits() if hasattr(profile, 'act_pool_splits') else [
-            (0, profile.act_bank_size, profile.ofm_bank_size)
-        ]
         if idx_l > 0 and tile_sb['tile_h'] > 0 and cfg.op_type in (OP_CONV2D, OP_DW_CONV, OP_ELTWISE_ADD):
             th_sb, tw_sb = tile_sb['tile_h'], tile_sb['tile_w']
             kh_eff = (eff_kh - 1) * max(1, cfg.dilation_h) + 1
@@ -1977,20 +1977,42 @@ def convert_model(model_path, calib_dir, input_path, output_path,
             need_in = tile_in_bytes * (2 if cfg.op_type == OP_ELTWISE_ADD else 1)
             tile_out_bytes = th_sb * tw_sb * cfg.out_c * elem_size
             k_depth = cfg.kernel_h * cfg.kernel_w * cfg.in_c
-            wgt_bytes = (cfg.out_c * k_depth * elem_size) if cfg.op_type == OP_CONV2D else 0
-            group_major = (cfg.op_type == OP_CONV2D and wgt_bytes > profile.weight_buf_size)
+            if cfg.op_type == OP_CONV2D:
+                wgt_bytes = cfg.out_c * k_depth * elem_size
+            elif cfg.op_type == OP_DW_CONV:
+                wgt_bytes = max(cfg.in_c, 64) * k_depth * elem_size
+            else:
+                wgt_bytes = 0
+            sb_wb = tile_sb.get('wgt_banks', 0)
+            sb_ifm, sb_ofm, sb_wgt_cap = (
+                profile.resolve_pool_banks(tile_sb.get('ifm_banks', 0), sb_wb)
+                if hasattr(profile, 'resolve_pool_banks')
+                else (*profile.resolve_act_banks(tile_sb.get('ifm_banks', 0)), profile.weight_buf_size)
+            )
+            group_major = (cfg.op_type == OP_CONV2D and wgt_bytes > sb_wgt_cap)
             ofm_db_worthwhile = (cfg.op_type == OP_CONV2D and k_depth <= 16)
-            sb_ifm, sb_ofm = profile.resolve_act_banks(tile_sb.get('ifm_banks', 0))
             sb_db_fits = (need_in <= (sb_ifm // 2) and tile_out_bytes <= (sb_ofm // 2))
             if not group_major and not sb_db_fits:
-                free_db_b = None
-                for cand_b, cand_ifm, cand_ofm in splits:
-                    if need_in <= (cand_ifm // 2) and tile_out_bytes <= (cand_ofm // 2):
-                        free_db_b = cand_b
+                free_db = None
+                wgt_cands = (profile.candidate_wgt_banks(wgt_bytes, op_name)
+                             if hasattr(profile, 'candidate_wgt_banks') else [0])
+                for cand_wb in wgt_cands:
+                    cand_wgt_cap = (profile.resolve_wgt_bytes(cand_wb)
+                                    if hasattr(profile, 'resolve_wgt_bytes') else profile.weight_buf_size)
+                    if wgt_bytes > cand_wgt_cap:
+                        continue
+                    splits = profile.act_pool_splits(cand_wb) if hasattr(profile, 'act_pool_splits') else [
+                        (0, profile.act_bank_size, profile.ofm_bank_size)
+                    ]
+                    for cand_b, cand_ifm, cand_ofm in splits:
+                        if need_in <= (cand_ifm // 2) and tile_out_bytes <= (cand_ofm // 2):
+                            free_db = (cand_b, cand_wb)
+                            break
+                    if free_db is not None:
                         break
-                if free_db_b is not None:
+                if free_db is not None:
                     tile = dict(tile_sb)
-                    tile['ifm_banks'] = free_db_b
+                    tile['ifm_banks'], tile['wgt_banks'] = free_db
                 elif need_in > (sb_ifm // 2) or (tile_out_bytes > (sb_ofm // 2) and ofm_db_worthwhile):
                     try:
                         tile = compute_tiling(
@@ -2012,7 +2034,8 @@ def convert_model(model_path, calib_dir, input_path, output_path,
         cfg.tile_num_h = tile['tile_num_h']
         cfg.tile_num_w = tile['tile_num_w']
         cfg.ifm_banks = tile.get('ifm_banks', 0)
-        eff_ifm, eff_ofm = profile.resolve_act_banks(cfg.ifm_banks)
+        cfg.wgt_banks = tile.get('wgt_banks', 0)
+        eff_ifm, eff_ofm = profile.resolve_act_banks(cfg.ifm_banks, cfg.wgt_banks)
         # Per-tile store preserves every spatial tile before bank-0 reuse.
         if tile.get('per_tile_store_en', False):
             cfg.sched_ctrl |= SCHED_CTRL_PER_TILE_STORE
@@ -2069,7 +2092,27 @@ def convert_model(model_path, calib_dir, input_path, output_path,
         for ch in sram_chains:
             print(f"    SRAM  L{ch[0]}..L{ch[-1]} ({len(ch)} layers)")
 
-    # 5. Pack model
+    # 5. Re-align K-major weight blobs for any layer whose dynamic wgt_banks
+    #    changed its resident row_group_channels, then pack model.
+    wb_cursor = 0
+    w_dtype = np.int16 if bits == 16 else np.int8
+    for cfg in npu_layers:
+        if cfg.op_type in (OP_CONV2D, OP_DW_CONV, OP_FC):
+            if cfg.op_type in (OP_CONV2D, OP_FC) and cfg.wgt_layout == WGT_LAYOUT_K_MAJOR:
+                eff_wgt_b = (profile.resolve_wgt_bytes(cfg.wgt_banks)
+                             if hasattr(profile, 'resolve_wgt_bytes') else profile.weight_buf_size)
+                old_lanes = max(1, row_group_channels(cfg, profile, bits))
+                new_lanes = row_group_channels(cfg, profile, bits, wgt_bytes_override=eff_wgt_b)
+                if new_lanes > 0 and old_lanes > 0 and new_lanes != old_lanes:
+                    kh = cfg.kernel_h if cfg.op_type == OP_CONV2D else 1
+                    kw = cfg.kernel_w if cfg.op_type == OP_CONV2D else 1
+                    w_arr = conv_weights_from_blob(
+                        weight_blobs[wb_cursor], WGT_LAYOUT_K_MAJOR,
+                        cfg.out_c, kh, kw, cfg.in_c, w_dtype, lanes=old_lanes)
+                    weight_blobs[wb_cursor] = conv_weights_to_blob(
+                        w_arr, WGT_LAYOUT_K_MAJOR, lanes=new_lanes)
+            wb_cursor += 1
+
     print(f"\n=== Packing NPU1 model ({len(npu_layers)} layers) ===")
     all_weights_bin = b''.join(weight_blobs)
     pack_model(npu_layers, all_weights_bin, output_path)
