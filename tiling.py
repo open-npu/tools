@@ -30,10 +30,94 @@ def _wgt_sched_metrics(op_type, raw_wgt_bytes, kd_bytes, out_c, elem_size, wgt_b
     return (oc_groups, grp_ch, no_wgt_pp, tile_oc)
 
 
+def estimate_tile_sched_cycles(
+    op_type, in_h, in_w, in_c, out_h, out_w, out_c,
+    kernel_h, kernel_w, kh_eff, kw_eff, stride_h, stride_w, elem_size,
+    tile_h, tile_w, tile_num_h, tile_num_w,
+    raw_wgt_bytes, oc_groups=1, grp_ch=64, double_buffer=False,
+    profile=None,
+):
+    """Estimate single-layer wall-clock cycles (compute + exposed DDR DMA)."""
+    if profile is None:
+        profile = DEFAULT_HW
+    ext_bw = max(4, int(getattr(profile, 'ext_bw_bytes', 16)))
+    bw_num = max(2, (ext_bw * 13) // 20)
+    in_mult = 2 if op_type == 'add' else 1
+    out_px = out_h * out_w
+    k_taps = max(1, kernel_h * kernel_w)
+
+    if op_type == 'conv':
+        macs = out_px * out_c * k_taps * in_c
+        comp_cyc = ((macs + profile.mac_lanes - 1) // profile.mac_lanes
+                    + (out_px * out_c + 7) // 8
+                    + out_h * max(1, oc_groups) * 14)
+    elif op_type == 'fc':
+        macs = out_c * in_c
+        comp_cyc = (macs + profile.mac_lanes - 1) // profile.mac_lanes + (out_c + 7) // 8 + 32
+    elif op_type == 'dw':
+        dw_lanes = max(1, profile.dw_parallel_ch)
+        macs = out_px * out_c * k_taps
+        comp_cyc = ((macs + dw_lanes - 1) // dw_lanes
+                    + (out_px * out_c + 7) // 8
+                    + out_h * ((out_c + dw_lanes - 1) // dw_lanes) * 8)
+    elif op_type == 'pool':
+        comp_cyc = 40 + (out_px * out_c * k_taps + 7) // 8
+    else:
+        comp_cyc = (out_px * out_c + 7) // 8
+
+    full_in_bytes = in_mult * in_h * in_w * in_c * elem_size
+    full_out_bytes = out_px * out_c * elem_size
+    wgt_dma = (24 + (raw_wgt_bytes + bw_num - 1) // bw_num) if raw_wgt_bytes > 0 else 0
+
+    if tile_h <= 0 or tile_w <= 0 or (tile_num_h * tile_num_w) <= 1:
+        in_dma = 24 * in_mult + (full_in_bytes + bw_num - 1) // bw_num
+        out_dma = 24 + (full_out_bytes + bw_num - 1) // bw_num
+        wgt_tot = wgt_dma * max(1, oc_groups if raw_wgt_bytes > 0 else 0) if oc_groups > 1 else wgt_dma
+        return wgt_tot + in_dma + comp_cyc + out_dma + 64
+
+    nh, nw = max(1, tile_num_h), max(1, tile_num_w)
+    ntiles = nh * nw
+    sum_ih = out_h * stride_h + nh * (kh_eff - stride_h)
+    sum_iw = out_w * stride_w + nw * (kw_eff - stride_w)
+    clipped_in_bytes = in_mult * sum_ih * sum_iw * in_c * elem_size
+
+    in_bursts = (in_mult * sum_ih * nw) if tile_w < out_w else (in_mult * ntiles)
+    out_bursts = (out_h * nw) if tile_w < out_w else ntiles
+    tot_in_dma = in_bursts * 12 + (clipped_in_bytes + bw_num - 1) // bw_num
+    tot_out_dma = out_bursts * 12 + (full_out_bytes + bw_num - 1) // bw_num
+
+    if double_buffer and oc_groups <= 1:
+        ld_t = (tot_in_dma + ntiles - 1) // ntiles
+        st_t = (tot_out_dma + ntiles - 1) // ntiles
+        cp_t = (comp_cyc + ntiles - 1) // ntiles
+        mid = max(0, ntiles - 2)
+        return (wgt_dma + ld_t
+                + max(cp_t, ld_t)
+                + mid * max(cp_t, ld_t + st_t)
+                + max(cp_t, st_t)
+                + st_t + ntiles * 112 + 64)
+
+    if oc_groups <= 1:
+        ld_t = (tot_in_dma + ntiles - 1) // ntiles
+        st_t = (tot_out_dma + ntiles - 1) // ntiles
+        inter_dma = (ld_t + st_t) if op_type != 'add' else (ld_t + st_t + 24)
+        return wgt_dma + ld_t + comp_cyc + ntiles * 48 + (ntiles - 1) * inter_dma + st_t + 64
+
+    gm_ok = (op_type == 'conv' and not double_buffer
+             and (out_c * elem_size) % 4 == 0
+             and (grp_ch * elem_size) % 4 == 0)
+    if gm_ok:
+        return wgt_dma + oc_groups * tot_in_dma + comp_cyc + oc_groups * tot_out_dma + ntiles * oc_groups * 48
+    return ntiles * wgt_dma + tot_in_dma + comp_cyc + tot_out_dma + ntiles * oc_groups * 48
+
+
 def _solve_tiling_for_banks(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
                             kh_eff, kw_eff, stride_h, stride_w, elem_size,
                             tile_oc, in_mult, ifm_bank, ofm_bank,
-                            ifm_banks, wgt_banks=0):
+                            ifm_banks, wgt_banks=0,
+                            allow_untiled=True, double_buffer=False,
+                            kernel_h=1, kernel_w=1, raw_wgt_bytes=0,
+                            oc_groups=1, grp_ch=64, profile=None):
     """Solve optimal tile dimensions for a fixed (ifm_bank, ofm_bank) capacity."""
     best_tile_h = None
     best_tile_w = None
@@ -53,6 +137,10 @@ def _solve_tiling_for_banks(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
 
     exact_pool_tiles = op_type == 'pool' and elem_size == 2
     add_elem_cap = 65535 if op_type == 'add' else None
+
+    min_db_tiles = 1
+    if not allow_untiled and (out_h * out_w) > 1:
+        min_db_tiles = 3 if (double_buffer and out_h >= 6) else 2
 
     for tile_h in range(1, max_tile_h + 1):
         if exact_pool_tiles and out_h % tile_h:
@@ -75,6 +163,8 @@ def _solve_tiling_for_banks(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
             nt_h = (out_h + tile_h - 1) // tile_h
             nt_w = (out_w + tile_w - 1) // tile_w
             nt = nt_h * nt_w
+            if nt < min_db_tiles:
+                continue
             not_full_w = 0 if tile_w == out_w else 1
             area = tile_h * tile_w
             cand_key = (nt, not_full_w, -area, abs(tile_h - tile_w))
@@ -145,10 +235,12 @@ def _solve_tiling_for_banks(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
 def compute_tiling(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
                    kernel_h=1, kernel_w=1, stride_h=1, stride_w=1,
                    dilation_h=1, dilation_w=1, elem_size=2,
-                   double_buffer=False, profile=None):
+                   double_buffer=False, profile=None, allow_untiled=None):
     """Compute optimal tile dimensions and 3-way (IFM/OFM/WGT) bank split for a layer."""
     if profile is None:
         profile = DEFAULT_HW
+    if allow_untiled is None:
+        allow_untiled = (not double_buffer) or ((out_h * out_w) <= 1)
 
     ifm_bank_def = profile.act_bank_size // 2 if double_buffer else profile.act_bank_size
     ofm_bank_def = profile.ofm_bank_size // 2 if double_buffer else profile.ofm_bank_size
@@ -240,7 +332,7 @@ def compute_tiling(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
     untiled_add_ok = (op_type != 'add') or ((out_h * out_w * out_c) <= 65535)
 
     # 1. Check if any 3-way (IFM, OFM, WGT) split lets the whole tensor coexist untiled.
-    if out_c <= param_max_ch and untiled_add_ok:
+    if allow_untiled and out_c <= param_max_ch and untiled_add_ok:
         best_untiled = None
         best_untiled_cost = None
         for wb_code in wgt_cands:
@@ -301,6 +393,10 @@ def compute_tiling(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
                     op_type, in_h, in_w, in_c, out_h, out_w, out_c,
                     kh_eff, kw_eff, stride_h, stride_w, elem_size,
                     tile_oc_eff, in_mult, ifm_b, ofm_b, ib_code, wb_code,
+                    allow_untiled=allow_untiled, double_buffer=double_buffer,
+                    kernel_h=kernel_h, kernel_w=kernel_w,
+                    raw_wgt_bytes=raw_wgt_bytes, oc_groups=oc_groups,
+                    grp_ch=grp_ch, profile=profile,
                 )
             except ValueError as exc:
                 last_err = exc

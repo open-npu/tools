@@ -38,7 +38,7 @@ from model_packer import (
     SCHED_CTRL_DB_EN, SCHED_CTRL_FUSE_START, SCHED_CTRL_FUSE_MID, SCHED_CTRL_FUSE_END,
     SCHED_CTRL_PER_TILE_STORE, SCHED_CTRL_FUSE_STRIP, SCHED_CTRL_SUPER_BLOCK,
 )
-from tiling import compute_tiling
+from tiling import compute_tiling, estimate_tile_sched_cycles
 from layer_fusion import (
     detect_fusible_blocks, compute_fused_tiling, stamp_fused_tiling,
     apply_super_block_fusion, apply_conv_pool_strip_fusion, apply_untiled_sram_fusion,
@@ -2013,9 +2013,9 @@ def convert_model(model_path, calib_dir, input_path, output_path,
                 if free_db is not None:
                     tile = dict(tile_sb)
                     tile['ifm_banks'], tile['wgt_banks'] = free_db
-                elif need_in > (sb_ifm // 2) or (tile_out_bytes > (sb_ofm // 2) and ofm_db_worthwhile):
+                elif need_in > (sb_ifm // 2) or tile_out_bytes > (sb_ofm // 2):
                     try:
-                        tile = compute_tiling(
+                        tile_db = compute_tiling(
                             op_type=op_name,
                             in_h=cfg.in_h, in_w=cfg.in_w, in_c=cfg.in_c,
                             out_h=cfg.out_h, out_w=cfg.out_w, out_c=cfg.out_c,
@@ -2026,6 +2026,28 @@ def convert_model(model_path, calib_dir, input_path, output_path,
                             double_buffer=True,
                             profile=profile,
                         )
+                        if tile_db['tile_h'] > 0:
+                            est_sb = estimate_tile_sched_cycles(
+                                op_name, cfg.in_h, cfg.in_w, cfg.in_c,
+                                cfg.out_h, cfg.out_w, cfg.out_c,
+                                eff_kh, eff_kw, kh_eff, kw_eff, eff_sh, eff_sw,
+                                elem_size, th_sb, tw_sb,
+                                tile_sb['tile_num_h'], tile_sb['tile_num_w'],
+                                wgt_bytes, 1, 64, False, profile=profile,
+                            )
+                            est_db = estimate_tile_sched_cycles(
+                                op_name, cfg.in_h, cfg.in_w, cfg.in_c,
+                                cfg.out_h, cfg.out_w, cfg.out_c,
+                                eff_kh, eff_kw, kh_eff, kw_eff, eff_sh, eff_sw,
+                                elem_size, tile_db['tile_h'], tile_db['tile_w'],
+                                tile_db['tile_num_h'], tile_db['tile_num_w'],
+                                wgt_bytes, 1, 64, True, profile=profile,
+                            )
+                            tile = (
+                                tile_db
+                                if (est_db + 192 < int(est_sb * 0.95))
+                                else tile_sb
+                            )
                     except ValueError:
                         tile = tile_sb
 
@@ -2091,6 +2113,97 @@ def convert_model(model_path, calib_dir, input_path, output_path,
             print(f"    STRIP L{ci}->L{pi}: {sc} strips (prod_h={ph}, pool_h={psh})")
         for ch in sram_chains:
             print(f"    SRAM  L{ch[0]}..L{ch[-1]} ({len(ch)} layers)")
+
+    # 4d. Isolated untiled DB pipeline cost guard:
+    #     Untiled layers that did NOT join any cross-layer SRAM chain execute
+    #     single-buffer (100% Load + Compute + 100% Store serialized). Re-tile
+    #     them for DB_EN=1 whenever pipelined tiles hide enough DDR latency to
+    #     beat serialized single-buffer execution.
+    fuse_any_mask = (SCHED_CTRL_FUSE_START | SCHED_CTRL_FUSE_MID | SCHED_CTRL_FUSE_END
+                     | SCHED_CTRL_SUPER_BLOCK | SCHED_CTRL_FUSE_STRIP)
+    iso_retiled = []
+    for idx_l, cfg in enumerate(npu_layers):
+        if idx_l == 0 or cfg.tile_h > 0 or (cfg.sched_ctrl & fuse_any_mask):
+            continue
+        if cfg.op_type not in (OP_CONV2D, OP_DW_CONV, OP_ELTWISE_ADD):
+            continue
+        if cfg.out_h * cfg.out_w <= 1 or cfg.out_c > profile.param_sram_max_ch:
+            continue
+        if (cfg.op_type == OP_DW_CONV and cfg.out_h == 1 and cfg.out_w == 1
+                and cfg.kernel_h == cfg.in_h and cfg.kernel_w == cfg.in_w):
+            continue
+        op_name = op_type_names.get(cfg.op_type, 'conv')
+        eff_kh, eff_kw = max(1, cfg.kernel_h), max(1, cfg.kernel_w)
+        eff_sh, eff_sw = max(1, cfg.stride_h), max(1, cfg.stride_w)
+        kh_eff = (eff_kh - 1) * max(1, cfg.dilation_h) + 1
+        kw_eff = (eff_kw - 1) * max(1, cfg.dilation_w) + 1
+        if cfg.op_type == OP_CONV2D:
+            raw_wgt_b = cfg.out_c * eff_kh * eff_kw * cfg.in_c * elem_size
+        elif cfg.op_type == OP_DW_CONV:
+            raw_wgt_b = cfg.in_c * eff_kh * eff_kw * elem_size
+        else:
+            raw_wgt_b = 0
+        cur_wgt_cap = (profile.resolve_wgt_bytes(cfg.wgt_banks)
+                       if hasattr(profile, 'resolve_wgt_bytes') else profile.weight_buf_size)
+        if raw_wgt_b > cur_wgt_cap:
+            continue
+        est_untiled = estimate_tile_sched_cycles(
+            op_name, cfg.in_h, cfg.in_w, cfg.in_c,
+            cfg.out_h, cfg.out_w, cfg.out_c,
+            eff_kh, eff_kw, kh_eff, kw_eff, eff_sh, eff_sw,
+            elem_size, 0, 0, 0, 0, raw_wgt_b, 1, 64, False, profile=profile,
+        )
+        try:
+            tile_db = compute_tiling(
+                op_type=op_name,
+                in_h=cfg.in_h, in_w=cfg.in_w, in_c=cfg.in_c,
+                out_h=cfg.out_h, out_w=cfg.out_w, out_c=cfg.out_c,
+                kernel_h=eff_kh, kernel_w=eff_kw,
+                stride_h=eff_sh, stride_w=eff_sw,
+                dilation_h=cfg.dilation_h, dilation_w=cfg.dilation_w,
+                elem_size=elem_size,
+                double_buffer=True,
+                profile=profile,
+                allow_untiled=False,
+            )
+        except ValueError:
+            continue
+        if tile_db['tile_h'] <= 0:
+            continue
+        db_ifm, db_ofm, db_wgt_cap = (
+            profile.resolve_pool_banks(tile_db.get('ifm_banks', 0), tile_db.get('wgt_banks', 0))
+            if hasattr(profile, 'resolve_pool_banks')
+            else (*profile.resolve_act_banks(tile_db.get('ifm_banks', 0)), profile.weight_buf_size)
+        )
+        if raw_wgt_b > db_wgt_cap:
+            continue
+        in_th = (tile_db['tile_h'] - 1) * eff_sh + kh_eff
+        in_tw = (tile_db['tile_w'] - 1) * eff_sw + kw_eff
+        t_in = ((in_th * in_tw * cfg.in_c * elem_size + 3) // 4) * 4
+        need_in = t_in * (2 if cfg.op_type == OP_ELTWISE_ADD else 1)
+        t_out = tile_db['tile_h'] * tile_db['tile_w'] * cfg.out_c * elem_size
+        if need_in > (db_ifm // 2) or t_out > (db_ofm // 2):
+            continue
+        est_db = estimate_tile_sched_cycles(
+            op_name, cfg.in_h, cfg.in_w, cfg.in_c,
+            cfg.out_h, cfg.out_w, cfg.out_c,
+            eff_kh, eff_kw, kh_eff, kw_eff, eff_sh, eff_sw,
+            elem_size, tile_db['tile_h'], tile_db['tile_w'],
+            tile_db['tile_num_h'], tile_db['tile_num_w'],
+            raw_wgt_b, 1, 64, True, profile=profile,
+        )
+        if est_db + 256 < int(est_untiled * 0.94):
+            cfg.tile_h = tile_db['tile_h']
+            cfg.tile_w = tile_db['tile_w']
+            cfg.tile_num_h = tile_db['tile_num_h']
+            cfg.tile_num_w = tile_db['tile_num_w']
+            cfg.ifm_banks = tile_db.get('ifm_banks', 0)
+            cfg.wgt_banks = tile_db.get('wgt_banks', 0)
+            cfg.sched_ctrl |= (SCHED_CTRL_PER_TILE_STORE | SCHED_CTRL_DB_EN)
+            iso_retiled.append((idx_l, f"{cfg.tile_h}x{cfg.tile_w}@{cfg.tile_num_h}x{cfg.tile_num_w}",
+                                f"b={cfg.ifm_banks}/w={cfg.wgt_banks}"))
+    if iso_retiled:
+        print(f"    DB-RETILE isolated layers: {iso_retiled}")
 
     # 5. Re-align K-major weight blobs for any layer whose dynamic wgt_banks
     #    changed its resident row_group_channels, then pack model.

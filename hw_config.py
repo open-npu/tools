@@ -186,6 +186,8 @@ def hw_config_from_args(args) -> HWConfig:
         ),
         dma_bus_proto=(getattr(args, 'dma_bus_proto', None) or DEFAULT_HW.dma_bus_proto),
         elastic_act_pool=not getattr(args, 'no_elastic_pool', False),
+        elastic_wgt_pool=not (getattr(args, 'no_elastic_pool', False)
+                              or getattr(args, 'no_elastic_wgt_pool', False)),
     )
 
 
@@ -218,4 +220,6 @@ def add_hw_args(parser):
     grp.add_argument('--dma-bus-proto', type=str, choices=['wb', 'axi4'], default=None,
                      help='External DMA master protocol (wb or axi4; default: wb)')
     grp.add_argument('--no-elastic-pool', action='store_true',
-                     help='Disable dynamic 16KB multi-bank IFM/OFM pool partitioning')
+                     help='Disable dynamic 16KB multi-bank SRAM pool partitioning (fixed 32/48/80KB)')
+    grp.add_argument('--no-elastic-wgt-pool', action='store_true',
+                     help='Disable dynamic weight bank sharing (5-bank 80KB ACT + fixed 80KB WGT)')

@@ -399,23 +399,34 @@ def parse_soc_log(path: str) -> SoCLogSummary:
             m_stl = _RE_STL.search(line)
             if m_stl:
                 idx = int(m_stl.group(1))
+                if idx == getattr(summary, "_prev_stl_idx", -99):
+                    continue
+                raw_vals = [int(m_stl.group(k)) for k in range(2, 14)]
+                raw_dma = int(m_stl.group(14)) if m_stl.group(14) is not None else 0
+                raw_wst = int(m_stl.group(15))
+                # Across Untiled SRAM_FUSE chains, RTL PMU counters accumulate without clearing
+                # (st_oth increments 1, 2, 3, ... for each chained layer). Diff against the
+                # previous raw snapshot so per-layer and total PMU cycles are never double-counted.
+                prev_raw = getattr(summary, "_prev_stl_raw", None)
+                prev_idx = getattr(summary, "_prev_stl_idx", -99)
+                cur_full = raw_vals + [raw_dma, raw_wst]
+                if (prev_raw is not None and idx == prev_idx + 1
+                        and raw_vals[7] > 1 and raw_vals[7] >= prev_raw[7]
+                        and all(c >= p for c, p in zip(cur_full, prev_raw))):
+                    eff = [c - p for c, p in zip(cur_full, prev_raw)]
+                else:
+                    eff = list(cur_full)
+                summary._prev_stl_raw = cur_full
+                summary._prev_stl_idx = idx
+
                 rec = summary.layers.setdefault(idx, HWLayerPMU(idx=idx))
-                rec.st_mac = int(m_stl.group(2))
-                rec.st_wait = int(m_stl.group(3))
-                rec.st_wb = int(m_stl.group(4))
-                rec.st_pool = int(m_stl.group(5))
-                rec.st_add = int(m_stl.group(6))
-                rec.st_rsz = int(m_stl.group(7))
-                rec.st_cfg = int(m_stl.group(8))
-                rec.st_oth = int(m_stl.group(9))
-                rec.wt_act = int(m_stl.group(10))
-                rec.wt_wgt = int(m_stl.group(11))
-                rec.wt_db = int(m_stl.group(12))
-                rec.mac_idle = int(m_stl.group(13))
+                (rec.st_mac, rec.st_wait, rec.st_wb, rec.st_pool, rec.st_add,
+                 rec.st_rsz, rec.st_cfg, rec.st_oth, rec.wt_act, rec.wt_wgt,
+                 rec.wt_db, rec.mac_idle) = eff[:12]
                 if m_stl.group(14) is not None:
-                    rec.dma_cycles = int(m_stl.group(14))
-                rec.wt_store = int(m_stl.group(15))
-                if rec.npu_cycles == 0:
+                    rec.dma_cycles = eff[12]
+                rec.wt_store = eff[13]
+                if rec.npu_cycles == 0 or idx == prev_idx + 1:
                     rec.npu_cycles = (
                         rec.st_mac + rec.st_wait + rec.st_wb + rec.st_pool
                         + rec.st_add + rec.st_rsz + rec.st_cfg + rec.st_oth
@@ -611,11 +622,14 @@ def analyze_model(
 
         # 3. Tiling & Schedule Analysis
         # Replicate SoC untile optimization check if untiled in SRAM fits
-        tiled = (d.tile_h > 0 and d.tile_w > 0 and (d.tile_num_h * d.tile_num_w) > 1)
-        num_tiles = (d.tile_num_h * d.tile_num_w) if tiled else 1
-        db_en = bool(d.sched_ctrl & SCHED_CTRL_DB_EN)
-
         sc = d.sched_ctrl
+        if sc & SCHED_CTRL_FUSE_STRIP:
+            tiled = d.tile_num_h > 1
+            num_tiles = max(1, d.tile_num_h)
+        else:
+            tiled = (d.tile_h > 0 and d.tile_w > 0 and (d.tile_num_h * d.tile_num_w) > 1)
+            num_tiles = (d.tile_num_h * d.tile_num_w) if tiled else 1
+        db_en = bool(sc & SCHED_CTRL_DB_EN)
         fuse_flags = []
         if i in soc_super_map:
             s_lo, s_hi = soc_super_map[i]
@@ -697,7 +711,7 @@ def analyze_model(
         ifm_used_b = tile_in_b * (2 if (db_en and tiled and d.op_type != OP_ELTWISE_ADD) else 1)
         ofm_used_b = tile_out_b * (2 if (db_en and tiled) else 1)
         if d.op_type == OP_CONCAT:
-            ifm_used_b = min(hw.act_bank_size, tile_in_b + tile_out_b)
+            ifm_used_b = min(ifm_cap_b, tile_in_b + tile_out_b)
         prm_used_b = min(hw.param_sram_size, raw_param)
         # In a hardware Super-Block, all sub-layers keep weights & params co-resident in WGT/PRM SRAM
         if i in soc_super_map:
@@ -1094,10 +1108,14 @@ def print_report(
     print("=" * 94)
     print(f"  OPEN-NPU NSIGHT-STYLE PROFILER  |  Model: {model_label}  |  Mode: {mode_str}")
     print("=" * 94)
+    is_unified = bool(getattr(hw, "elastic_wgt_pool", False) and getattr(hw, "elastic_act_pool", False))
+    sram_hdr = (
+        f"{hw.spad_total_kb} KB SRAM ({(hw.act_bank_size + hw.ofm_bank_size + hw.weight_buf_size) // 1024} KB Unified 10x{getattr(hw, 'pool_bank_size', 16384) // 1024}K IFM/OFM/WGT Pool + {hw.param_sram_size // 1024}K PRM)"
+        if is_unified
+        else f"{hw.spad_total_kb} KB 4-Bank SRAM (IFM {hw.act_bank_size // 1024}K / OFM {hw.ofm_bank_size // 1024}K / WGT {hw.weight_buf_size // 1024}K / PRM {hw.param_sram_size // 1024}K)"
+    )
     print(f"  HW Config : {hw.mac_lanes} Dense MACs/cyc | {hw.dw_parallel_ch} DW lanes | "
-          f"{PPU_LANES} PPU lanes | {hw.spad_total_kb} KB 4-Bank SRAM "
-          f"(IFM {hw.act_bank_size // 1024}K / OFM {hw.ofm_bank_size // 1024}K / "
-          f"WGT {hw.weight_buf_size // 1024}K / PRM {hw.param_sram_size // 1024}K)")
+          f"{PPU_LANES} PPU lanes | {sram_hdr}")
     print(f"  Bus & Clk : {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} ({hw.ext_bw_bytes} B/cyc) "
           f"@ {freq_mhz:.0f} MHz  |  Peak: {peak_gmacs:.2f} GMAC/s ({peak_gmacs * 2:.2f} GOPS), "
           f"{peak_bw_gbs:.2f} GB/s  |  HW_CONFIG=0x{hw.hw_config_reg:08X}")
@@ -1155,21 +1173,37 @@ def print_report(
         print(f"  {fam:<12} {len(plist):>4} {fc:>12,} {100.0 * fc / max(1, total_cycles):>5.1f}% "
               f"{fm / 1e6:>9.2f} {_fmt_bytes(fb):>11} {fai:>8.2f} {fsol:>8.1f}%")
 
-    # ── Section 3: 4-Bank On-Chip SRAM ("Cache") & Traffic Audit ──
-    print("\n[3] ON-CHIP 4-BANK SRAM ('CACHE') OCCUPANCY & DATAFLOW EFFICIENCY")
+    # ── Section 3: Unified Elastic Pool + PRM SRAM ("Cache") & Traffic Audit ──
+    pool_total_b = hw.act_bank_size + hw.ofm_bank_size + hw.weight_buf_size
+    bank_g_kb = getattr(hw, "pool_bank_size", 16384) // 1024
+    pool_tag = (
+        f"{pool_total_b // (bank_g_kb * 1024)}x{bank_g_kb}KB UNIFIED POOL + PRM"
+        if is_unified
+        else "4-BANK SRAM ('CACHE')"
+    )
+    print(f"\n[3] ON-CHIP {pool_tag} OCCUPANCY & DATAFLOW EFFICIENCY")
     for bname, cap, occ_fn, used_fn in [
-        ("IFM Bank", hw.act_bank_size, lambda p: p.ifm_occ_pct, lambda p: p.ifm_used_bytes),
-        ("OFM Bank", hw.ofm_bank_size, lambda p: p.ofm_occ_pct, lambda p: p.ofm_used_bytes),
-        ("WGT Bank", hw.weight_buf_size, lambda p: p.wgt_occ_pct, lambda p: p.wgt_used_bytes),
-        ("PRM Bank", hw.param_sram_size, lambda p: p.prm_occ_pct, lambda p: p.prm_used_bytes),
+        ("IFM Part.", hw.act_bank_size, lambda p: p.ifm_occ_pct, lambda p: p.ifm_used_bytes),
+        ("OFM Part.", hw.ofm_bank_size, lambda p: p.ofm_occ_pct, lambda p: p.ofm_used_bytes),
+        ("WGT Part.", hw.weight_buf_size, lambda p: p.wgt_occ_pct, lambda p: p.wgt_used_bytes),
+        ("PRM Bank ", hw.param_sram_size, lambda p: p.prm_occ_pct, lambda p: p.prm_used_bytes),
     ]:
         active = [p for p in profiles if used_fn(p) > 0]
         peak_u = max((used_fn(p) for p in active), default=0)
         avg_occ = (sum(occ_fn(p) for p in active) / len(active)) if active else 0.0
         full_cnt = sum(1 for p in active if occ_fn(p) >= 85.0)
-        print(f"  {bname:<9} ({cap // 1024:>2} KB) : Peak = {_fmt_bytes(peak_u):>8} "
-              f"({min(100.0, 100.0 * peak_u / cap):5.1f}%)  |  Avg Active Occupancy = {avg_occ:5.1f}%  "
+        cap_lbl = f"16-{pool_total_b // 1024 - 32}K" if (bname != "PRM Bank " and is_unified) else f"{cap // 1024:>2} KB"
+        print(f"  {bname:<9} ({cap_lbl:>6}) : Peak = {_fmt_bytes(peak_u):>8} "
+              f"  |  Avg Partition Occupancy = {avg_occ:5.1f}%  "
               f"|  High-Pressure Layers (>=85%): {full_cnt}/{len(active)}")
+    pool_used_list = [min(pool_total_b, p.ifm_used_bytes + p.ofm_used_bytes + p.wgt_used_bytes) for p in profiles]
+    pool_peak_b = max(pool_used_list, default=0)
+    pool_avg_pct = (sum(100.0 * u / pool_total_b for u in pool_used_list) / len(pool_used_list)) if pool_used_list else 0.0
+    tot_cyc_w = sum(max(1, cyc_fn(p)) for p in profiles)
+    pool_cyc_pct = (sum((100.0 * u / pool_total_b) * max(1, cyc_fn(p)) for u, p in zip(pool_used_list, profiles)) / max(1, tot_cyc_w))
+    print(f"  Unified Pool ({pool_total_b // 1024:>3} KB): Peak = {_fmt_bytes(pool_peak_b):>8} "
+          f"({100.0 * pool_peak_b / pool_total_b:5.1f}%)  |  Layer-Avg = {pool_avg_pct:5.1f}%  "
+          f"|  Cycle-Weighted = {pool_cyc_pct:5.1f}%")
 
     tiled_cnt = sum(1 for p in profiles if p.tiled)
     db_cnt = sum(1 for p in profiles if p.db_en)
@@ -1363,11 +1397,15 @@ def render_png_dashboard(
     drw.rectangle([24, 20, 34, 132], fill=NV_GREEN)
     mode_tag = "RTL/SoC Hardware PMU + Roofline" if has_hw else "Offline Analytical + Roofline"
     drw.text((52, 34), f"OPEN-NPU NSIGHT PROFILER  —  {model_label}", font=fnt["h1"], fill=TXT)
-    pool_lbl = "80KB Elastic IFM/OFM" if getattr(hw, "elastic_act_pool", False) else "32/48 KB"
+    sram_sub = (
+        f"160KB Unified 10x16K Pool + {hw.param_sram_size // 1024}KB PRM"
+        if (getattr(hw, "elastic_wgt_pool", False) and getattr(hw, "elastic_act_pool", False))
+        else ("80KB Elastic IFM/OFM + 80/12 KB" if getattr(hw, "elastic_act_pool", False) else "32/48/80/12 KB")
+    )
     drw.text(
         (52, 76),
         f"Mode: {mode_tag}   |   HW: {hw.mac_lanes} Dense MACs, {hw.dw_parallel_ch} DW, {PPU_LANES} PPU   |   "
-        f"SRAM: {hw.spad_total_kb} KB ({pool_lbl} + 80/12 KB)   |   Bus: {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz",
+        f"SRAM: {hw.spad_total_kb} KB ({sram_sub})   |   Bus: {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz",
         font=fnt["body"], fill=MUTED,
     )
 
@@ -1565,12 +1603,12 @@ def render_png_dashboard(
 
     # ── Panel 3: On-Chip Elastic Activation Pool + WGT/PRM SRAM & Traffic Waterfall ──
     p3 = (24, 610, 1088, 1030)
-    card(*p3, "3. ON-CHIP SRAM (80KB ELASTIC 5x16K IFM/OFM POOL + WGT/PRM) & DDR TRAFFIC")
+    card(*p3, "3. ON-CHIP SRAM (160KB UNIFIED 10x16K IFM/OFM/WGT POOL + PRM) & DDR TRAFFIC")
     sy = p3[1] + 62
     banks = [
-        ("IFM Pool (16-64K)", hw.act_bank_size, lambda p: p.ifm_used_bytes, lambda p: p.ifm_occ_pct, CYAN),
-        ("OFM Pool (16-64K)", hw.ofm_bank_size, lambda p: p.ofm_used_bytes, lambda p: p.ofm_occ_pct, NV_GREEN),
-        ("WGT Bank (80 KB)", hw.weight_buf_size, lambda p: p.wgt_used_bytes, lambda p: p.wgt_occ_pct, AMBER),
+        ("IFM Part (16-128K)", hw.act_bank_size, lambda p: p.ifm_used_bytes, lambda p: p.ifm_occ_pct, CYAN),
+        ("OFM Part (16-128K)", hw.ofm_bank_size, lambda p: p.ofm_used_bytes, lambda p: p.ofm_occ_pct, NV_GREEN),
+        ("WGT Part (16-128K)", hw.weight_buf_size, lambda p: p.wgt_used_bytes, lambda p: p.wgt_occ_pct, AMBER),
         ("PRM Bank (12 KB)", hw.param_sram_size, lambda p: p.prm_used_bytes, lambda p: p.prm_occ_pct, VIOLET),
     ]
     for bname, _bcap, ufn, ofn, bcol in banks:
@@ -1814,7 +1852,7 @@ def render_html_dashboard(
   #tip {{ position:fixed; display:none; background:#1f2937; border:1px solid #76b900; padding:8px 10px; border-radius:6px; font-size:12px; pointer-events:none; z-index:99; }}
 </style></head><body>
 <h1>Open-NPU Nsight-Style Interactive Profiler — {_html.escape(model_label)}</h1>
-<div class="sub">HW: {hw.mac_lanes} Dense MACs | {hw.dw_parallel_ch} DW | {PPU_LANES} PPU | {hw.spad_total_kb} KB SRAM (80 KB Elastic 5x16K IFM/OFM Pool + 80 KB WGT + 12 KB PRM) | {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz | Mode: {'RTL HW PMU' if has_hw else 'Analytical Roofline'}</div>
+<div class="sub">HW: {hw.mac_lanes} Dense MACs | {hw.dw_parallel_ch} DW | {PPU_LANES} PPU | {hw.spad_total_kb} KB SRAM (160 KB Unified 10x16K IFM/OFM/WGT Pool + 12 KB PRM) | {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz | Mode: {'RTL HW PMU' if has_hw else 'Analytical Roofline'}</div>
 <div class="kpis">
   <div class="kpi"><div class="k">Active Cycles</div><div class="v">{total_cycles:,}</div></div>
   <div class="kpi"><div class="k">Latency / FPS</div><div class="v" style="color:#76b900">{lat_ms:.2f} ms ({1000.0 / max(1e-6, lat_ms):.1f} FPS)</div></div>
