@@ -49,21 +49,19 @@ def estimate_tile_sched_cycles(
     if op_type == 'conv':
         macs = out_px * out_c * k_taps * in_c
         comp_cyc = ((macs + profile.mac_lanes - 1) // profile.mac_lanes
-                    + (out_px * out_c + 7) // 8
-                    + out_h * max(1, oc_groups) * 14)
+                    + out_h * max(1, oc_groups) * 10)
     elif op_type == 'fc':
         macs = out_c * in_c
-        comp_cyc = (macs + profile.mac_lanes - 1) // profile.mac_lanes + (out_c + 7) // 8 + 32
+        comp_cyc = (macs + profile.mac_lanes - 1) // profile.mac_lanes + (out_c + 15) // 16 + 24
     elif op_type == 'dw':
-        dw_lanes = max(1, profile.dw_parallel_ch)
+        dw_lanes = max(1, profile.mac_lanes)
         macs = out_px * out_c * k_taps
         comp_cyc = ((macs + dw_lanes - 1) // dw_lanes
-                    + (out_px * out_c + 7) // 8
-                    + out_h * ((out_c + dw_lanes - 1) // dw_lanes) * 8)
+                    + out_h * ((out_c + dw_lanes - 1) // dw_lanes) * 6)
     elif op_type == 'pool':
-        comp_cyc = 40 + (out_px * out_c * k_taps + 7) // 8
+        comp_cyc = 40 + (out_px * out_c * k_taps + 15) // 16
     else:
-        comp_cyc = (out_px * out_c + 7) // 8
+        comp_cyc = (out_px * out_c + 15) // 16
 
     full_in_bytes = in_mult * in_h * in_w * in_c * elem_size
     full_out_bytes = out_px * out_c * elem_size

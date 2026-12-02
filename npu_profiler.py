@@ -69,7 +69,7 @@ OP_NAMES = {
     OP_CONCAT: "Concat",
 }
 
-PPU_LANES = 8
+PPU_LANES = 16
 PHYSICAL_PARAM_BYTES_PER_CH = 16  # 4 x 32-bit words per channel in RTL PARAM SRAM
 BINARY_PARAM_BYTES_PER_CH = 14    # packed NPU1 descriptor bytes per channel
 
@@ -698,8 +698,8 @@ def analyze_model(
                 wgt_used_b = min(wgt_cap_b, grp_ch * wgt_per_oc)
                 wgt_reloads = num_tiles if tiled else 1
         elif d.op_type == OP_DW_CONV:
-            oc_groups = math.ceil(d.out_c / hw.dw_parallel_ch)
-            lane_occ_pct = (d.out_c / (oc_groups * hw.dw_parallel_ch)) * 100.0 if oc_groups else 100.0
+            oc_groups = math.ceil(d.out_c / hw.mac_lanes)
+            lane_occ_pct = (d.out_c / (oc_groups * hw.mac_lanes)) * 100.0 if oc_groups else 100.0
             wgt_used_b = min(raw_wgt, wgt_cap_b)
             wgt_reloads = 1
         else:
@@ -759,19 +759,22 @@ def analyze_model(
         if d.op_type in (OP_CONV2D, OP_FC):
             k_depth = d.kernel_h * d.kernel_w * d.in_c
             ideal_mac_cyc = out_px * oc_groups * k_depth
-            # 8-lane PPU drains up to 64 lanes in 8 cycles per output pixel/OC-group
+            # 16-lane PPU drains up to 64 lanes in 4 cycles in background via racc_sh
             ppu_cyc_per_px = sum(
                 math.ceil(min(hw.mac_lanes, d.out_c - g * hw.mac_lanes) / PPU_LANES)
                 for g in range(oc_groups)
             )
             ideal_ppu_cyc = out_px * ppu_cyc_per_px
-            # Row engine sequences K-loop then WB per pixel/group
-            ideal_comp_cyc = ideal_mac_cyc + ideal_ppu_cyc
+            # Background shadow accumulator hides PPU drain behind next pixel's K-loop
+            ideal_comp_cyc = max(ideal_mac_cyc, ideal_ppu_cyc) + ppu_cyc_per_px + 5
         elif d.op_type == OP_DW_CONV:
             k_area = d.kernel_h * d.kernel_w
             ideal_mac_cyc = out_px * oc_groups * k_area
-            ideal_ppu_cyc = out_px * oc_groups  # 8 DW lanes match 8 PPU lanes (1 cyc WB)
-            ideal_comp_cyc = ideal_mac_cyc + ideal_ppu_cyc
+            ideal_ppu_cyc = out_px * sum(
+                math.ceil(min(hw.mac_lanes, d.out_c - g * hw.mac_lanes) / PPU_LANES)
+                for g in range(oc_groups)
+            )
+            ideal_comp_cyc = max(ideal_mac_cyc, ideal_ppu_cyc) + 12
         elif d.op_type == OP_POOLING:
             k_area = (d.in_h * d.in_w) if d.global_pool else (d.pool_h * d.pool_w)
             ideal_mac_cyc = 0
