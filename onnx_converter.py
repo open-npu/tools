@@ -1547,17 +1547,24 @@ def convert_model(model_path, calib_dir, input_path, output_path,
                 pool_strides = node.attrs.get('strides', [2, 2])
                 pads = node.attrs.get('pads', [0, 0, 0, 0])
 
-            # Post-processing: pooling uses PASSTHROUGH (values stay in range)
-            # If followed by activation, use RELU_ONLY for clamp+relu
-            post_ctrl = PPU_MODE_PASSTHROUGH
+            # Offline AvgPool -> SumPool folding: when AvgPool has zero padding,
+            # fold 1/(pool_h * pool_w) directly into PPU requantize (M, S) so hardware
+            # skips the 64-cycle serial S_POOL_VEC_DIV stage completely!
+            fold_sumpool = (pool_mode == 1) and all(int(p) == 0 for p in pads)
+            if fold_sumpool:
+                pool_mode = 2  # SumPool
+
+            post_ctrl = PPU_MODE_CONV_REQ if fold_sumpool else PPU_MODE_PASSTHROUGH
             if bits == 16:
                 post_ctrl |= POST_INT16_OUT
             if op.get('relu6'):
                 post_ctrl |= POST_RELU6_EN
-                post_ctrl = (post_ctrl & ~0x03) | PPU_MODE_RELU_ONLY
+                if not fold_sumpool:
+                    post_ctrl = (post_ctrl & ~0x03) | PPU_MODE_RELU_ONLY
             elif op['relu']:
                 post_ctrl |= POST_RELU_EN
-                post_ctrl = (post_ctrl & ~0x03) | PPU_MODE_RELU_ONLY
+                if not fold_sumpool:
+                    post_ctrl = (post_ctrl & ~0x03) | PPU_MODE_RELU_ONLY
 
             cfg = LayerConfig(
                 op_type=OP_POOLING,
@@ -1575,13 +1582,20 @@ def convert_model(model_path, calib_dir, input_path, output_path,
                 clamp_min=qmin, clamp_max=qmax,
             )
 
-            # Per-channel params: Pool uses identity requant (M=1, S=0, bias=0)
-            # since output inherits input scale. PPU still needs params per channel.
-            ch_params = []
-            for c in range(oc):
-                ch_params.append(PerChannelParam(
-                    M=1, S=0, zp=int(zp_in), bias_q=0,
-                ))
+            if fold_sumpool:
+                win_area = max(1, int(kernel_shape[0]) * int(kernel_shape[1]))
+                m_arr, s_arr, _ = compute_requant_params(
+                    1.0, np.full(oc, 1.0 / float(win_area)), 1.0
+                )
+                ch_params = [
+                    PerChannelParam(M=int(m_arr[c]), S=int(s_arr[c]), zp=0, bias_q=0)
+                    for c in range(oc)
+                ]
+            else:
+                ch_params = [
+                    PerChannelParam(M=1, S=0, zp=int(zp_in), bias_q=0)
+                    for _ in range(oc)
+                ]
             cfg.ch_params = ch_params
             cfg.wgt_layout = pick_wgt_layout(cfg, profile, bits)
 

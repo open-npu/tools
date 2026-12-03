@@ -527,3 +527,185 @@ if __name__ == '__main__':
             info = {**layer, 'tiling': tile, 'elem_size': elem_size}
             layers_info.append(info)
         print_tiling_summary(layers_info, label)
+
+
+_POOL_RECIP_LUT = {
+    1: 0x40000000, 2: 0x40000000, 3: 0x55555556, 4: 0x40000000,
+    5: 0x33333333, 6: 0x2AAAAAAB, 7: 0x24924925, 8: 0x20000000,
+    9: 0x1C71C71C, 10: 0x1999999A, 11: 0x1745D174, 12: 0x15555555,
+    13: 0x13B13B14, 14: 0x12492492, 15: 0x11111111, 16: 0x10000000,
+    25: 0x0A3D70A4, 36: 0x071C71C7, 49: 0x05405405, 64: 0x04000000,
+}
+
+
+def compute_offline_layer_csrs(
+    op_type: int, int16: int,
+    in_h: int, in_w: int, in_c: int,
+    out_h: int, out_w: int, out_c: int,
+    kh: int = 1, kw: int = 1, dh: int = 1, dw: int = 1,
+    sh: int = 1, sw: int = 1, pt: int = 0, pl: int = 0,
+    pool_cfg: int = 0, resize_cfg: int = 0,
+    tile_h: int = 0, tile_w: int = 0, tile_nh: int = 1, tile_nw: int = 1,
+) -> dict:
+    """Compute offline geometry, 2D DMA step, AvgPool reciprocal, and Resize Q40 CSRs.
+
+    Returns {csr_addr: uint32_value} matching RTL npu_csr.v / npu_ctrl.v / npu_compute.v.
+    """
+    eb = 2 if int16 else 1
+    dh = dh if dh else 1
+    dw = dw if dw else 1
+    is_pool = (op_type == 3)
+    is_add_cat = (op_type in (4, 7))
+    is_rsz = (op_type == 5)
+    gpool = (pool_cfg >> 20) & 1
+
+    if is_pool:
+        ph = in_h if gpool else ((pool_cfg >> 4) & 0xF)
+        pw = in_w if gpool else ((pool_cfg >> 8) & 0xF)
+        psh = in_h if gpool else ((pool_cfg >> 12) & 0xF)
+        psw = in_w if gpool else ((pool_cfg >> 16) & 0xF)
+        kh_eff, kw_eff = ph, pw
+        ntap = ph * pw
+        t_sh, t_sw = psh, psw
+    else:
+        kh_eff = ((kh - 1) * dh + 1) if kh > 0 else 0
+        kw_eff = ((kw - 1) * dw + 1) if kw > 0 else 0
+        ntap = kh * kw
+        t_sh, t_sw = sh, sw
+
+    k_depth = ntap * in_c
+    in_hw_elems = in_h * in_w
+    in_total_words = (in_hw_elems * in_c * eb) >> 2
+    in_stride_b = in_w * in_c * eb
+    out_stride_b = out_w * out_c * eb
+
+    eff_th = tile_h if tile_h > 0 else out_h
+    eff_tw = tile_w if tile_h > 0 else out_w
+    nh = max(1, tile_nh) if tile_h > 0 else 1
+    nw = max(1, tile_nw) if tile_h > 0 else 1
+    last_th = (out_h - (nh - 1) * tile_h) if tile_h > 0 else out_h
+    last_tw = (out_w - (nw - 1) * tile_w) if tile_h > 0 else out_w
+    if last_th <= 0 or last_th > eff_th:
+        last_th = eff_th
+    if last_tw <= 0 or last_tw > eff_tw:
+        last_tw = eff_tw
+
+    vol_ch = out_c if op_type == 4 else (in_c if op_type == 7 else 1)
+    v00 = eff_th * eff_tw * vol_ch
+    v01 = eff_th * last_tw * vol_ch
+    v10 = last_th * eff_tw * vol_ch
+    v11 = last_th * last_tw * vol_ch
+
+    if tile_h == 0:
+        tile_in_h, tile_in_w = in_h, in_w
+    elif is_add_cat:
+        tile_in_h, tile_in_w = tile_h, tile_w
+    elif is_rsz:
+        rsz_sh = max(1, (resize_cfg >> 8) & 0xFF)
+        rsz_sw = max(1, (resize_cfg >> 16) & 0xFF)
+        if out_h > in_h * rsz_sh:
+            rsz_sh = max(1, (out_h + in_h - 1) // max(1, in_h))
+        if out_w > in_w * rsz_sw:
+            rsz_sw = max(1, (out_w + in_w - 1) // max(1, in_w))
+        rsz_mode = resize_cfg & 0xFF
+        tile_in_h = ((tile_h + rsz_sh - 1) // rsz_sh) + (2 if rsz_mode else 1)
+        tile_in_w = ((tile_w + rsz_sw - 1) // rsz_sw) + (2 if rsz_mode else 1)
+    else:
+        tile_in_h = (tile_h - 1) * t_sh + kh_eff
+        tile_in_w = (tile_w - 1) * t_sw + kw_eff
+
+    pad_left_eff = 0 if is_add_cat else pl
+    pad_top_eff = 0 if is_add_cat else pt
+    pad_left_w = (pad_left_eff * in_c * eb) >> 2
+    load_row_w = (tile_in_w * in_c * eb) >> 2
+    pad_top_sram_w = pad_top_eff * load_row_w
+
+    if is_rsz:
+        clamped_ih = min(in_h, tile_in_h)
+        xfer_0 = (clamped_ih * load_row_w) & 0xFFFF
+        xfer_1 = 0
+    else:
+        r0 = max(0, tile_in_h - pad_top_eff)
+        c0 = max(0, load_row_w - pad_left_w)
+        xfer_0 = ((r0 * load_row_w) & 0xFFFF) << 16 | ((r0 * c0) & 0xFFFF)
+        xfer_1 = ((tile_in_h * load_row_w) & 0xFFFF) << 16 | ((tile_in_h * c0) & 0xFFFF)
+
+    t_sh_2d = 1 if is_add_cat else t_sh
+    t_sw_2d = 1 if is_add_cat else t_sw
+    first_y = max(0, tile_h * t_sh_2d - pad_top_eff) * in_stride_b if tile_h > 0 else 0
+    step_y = (tile_h * t_sh_2d) * in_stride_b if tile_h > 0 else 0
+    first_x = max(0, tile_w * t_sw_2d - pad_left_eff) * (in_c * eb) if tile_h > 0 else 0
+    step_x = (tile_w * t_sw_2d) * (in_c * eb) if tile_h > 0 else 0
+
+    out_step_y = tile_h * out_stride_b if tile_h > 0 else 0
+    out_step_x = tile_w * (out_c * eb) if tile_h > 0 else 0
+    pad_out_rw = (eff_tw * out_c * eb) >> 2
+    last_out_rw = (last_tw * out_c * eb) >> 2
+    out_row_w = ((last_out_rw & 0xFFFF) << 16) | (pad_out_rw & 0xFFFF)
+    out_xfer_0 = (((eff_th * last_out_rw) & 0xFFFF) << 16) | ((eff_th * pad_out_rw) & 0xFFFF)
+    out_xfer_1 = (((last_th * last_out_rw) & 0xFFFF) << 16) | ((last_th * pad_out_rw) & 0xFFFF)
+
+    pool_recip = 0
+    if is_pool and ntap > 0:
+        pool_recip = _POOL_RECIP_LUT.get(ntap, ((1 << 32) + (ntap >> 1)) // ntap) & 0xFFFFFFFF
+
+    rsz_sc_h = rsz_sc_w = rsz_ts_h = rsz_ts_w = rsz_cs_h = rsz_cs_w = 0
+    if is_rsz:
+        rmode = resize_cfg & 0xFF
+        rcp_oh = (((1 << 40) - 1) // out_h + 1) if out_h > 0 else 0
+        rcp_ow = (((1 << 40) - 1) // out_w + 1) if out_w > 0 else 0
+        if rmode == 0:
+            rsz_sc_h = in_h * rcp_oh
+            rsz_sc_w = in_w * rcp_ow
+        else:
+            rcp_hm1 = (((1 << 40) - 1) // (out_h - 1) + 1) if out_h > 1 else 0
+            rcp_wm1 = (((1 << 40) - 1) // (out_w - 1) + 1) if out_w > 1 else 0
+            rsz_sc_h = ((in_h - 1) << 8) * rcp_hm1 if out_h > 1 else 0
+            rsz_sc_w = ((in_w - 1) << 8) * rcp_wm1 if out_w > 1 else 0
+        rsz_ts_h = tile_h * rsz_sc_h
+        rsz_ts_w = tile_w * rsz_sc_w
+        rsz_cs_h = tile_h * in_h * rcp_oh
+        rsz_cs_w = tile_w * in_w * rcp_ow
+
+    u32 = lambda x: int(x) & 0xFFFFFFFF
+    return {
+        0x07C: ((kw_eff & 0xFFFF) << 16) | (kh_eff & 0xFFFF),
+        0x080: ((pad_left_w & 0xFFFF) << 16) | (ntap & 0xFFFF),
+        0x084: u32(k_depth),
+        0x088: u32(in_hw_elems),
+        0x08C: u32(in_total_words),
+        0x090: ((last_tw & 0xFFFF) << 16) | (last_th & 0xFFFF),
+        0x094: u32(v00),
+        0x098: u32(v01),
+        0x09C: u32(v10),
+        0x0A0: u32(v11),
+        0x0A4: ((pad_top_sram_w & 0xFFFF) << 16) | (load_row_w & 0xFFFF),
+        0x0A8: u32(xfer_0),
+        0x0AC: u32(xfer_1),
+        0x0B0: u32(in_stride_b),
+        0x0B4: u32(out_stride_b),
+        0x0B8: u32(first_y),
+        0x0BC: u32(step_y),
+        0x0C0: u32(first_x),
+        0x0C4: u32(step_x),
+        0x0C8: u32(out_step_y),
+        0x0CC: u32(out_step_x),
+        0x0D0: u32(out_row_w),
+        0x0D4: u32(out_xfer_0),
+        0x0D8: u32(out_xfer_1),
+        0x0E4: u32(pool_recip),
+        0x0E8: u32(rsz_sc_h),
+        0x0EC: u32(rsz_sc_h >> 32),
+        0x0F0: u32(rsz_sc_w),
+        0x0F4: u32(rsz_sc_w >> 32),
+        0x0F8: u32(rsz_ts_h),
+        0x0FC: u32(rsz_ts_h >> 32),
+        0x13C: ((tile_in_h & 0xFFFF) << 16) | (tile_in_w & 0xFFFF),
+        0x168: u32(rsz_ts_w),
+        0x16C: u32(rsz_ts_w >> 32),
+        0x170: u32(rsz_cs_h),
+        0x174: u32(rsz_cs_h >> 32),
+        0x178: u32(rsz_cs_w),
+        0x17C: u32(rsz_cs_w >> 32),
+    }
+

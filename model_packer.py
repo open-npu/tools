@@ -558,13 +558,14 @@ def ref_pooling(input_nhwc, cfg):
         pool_sh, pool_sw = cfg.pool_stride_h, cfg.pool_stride_w
 
     pt, pl = cfg.pad_top, cfg.pad_left
-    is_avg = (cfg.pool_mode == 1)
+    is_sum = (cfg.pool_mode != 0)
+    need_div = (cfg.pool_mode == 1)
 
     acc = np.zeros((oh, ow, ch), dtype=np.int32)
     for o_h in range(oh):
         for o_w in range(ow):
             for c in range(ch):
-                if is_avg:
+                if is_sum:
                     result = np.int32(0)
                     count = 0
                 else:
@@ -579,14 +580,14 @@ def ref_pooling(input_nhwc, cfg):
                         if iw < 0 or iw >= in_w:
                             continue
                         val = np.int32(input_nhwc[ih, iw, c])
-                        if is_avg:
+                        if is_sum:
                             result += val
                             count += 1
                         else:
                             if val > result:
                                 result = val
 
-                if is_avg and count > 0:
+                if need_div and count > 0:
                     # Align with RTL reciprocal LUT (npu_compute.v S_POOL_DIV)
                     # RTL: half_count = count >> 1
                     #       rounded = pool_acc + half_count (pos) or - half_count (neg)
