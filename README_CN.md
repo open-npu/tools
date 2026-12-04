@@ -1,5 +1,8 @@
 # Open-NPU 工具链
 
+> [!IMPORTANT]
+> **本仓库已合并迁移至 [xiaoyaopeng/owlet-npu/tools](https://github.com/xiaoyaopeng/owlet-npu/tree/main/tools)**（统一单仓 **[Owlet NPU](https://github.com/xiaoyaopeng/owlet-npu)**），后续开发请移步新仓库。
+
 [English](README.md)
 
 用于 Open-NPU 加速器的神经网络模型转换、量化和打包的 Python 工具链。

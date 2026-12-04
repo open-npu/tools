@@ -1,5 +1,8 @@
 # Open-NPU Tools
 
+> [!IMPORTANT]
+> **This repository has moved to [xiaoyaopeng/owlet-npu/tools](https://github.com/xiaoyaopeng/owlet-npu/tree/main/tools)** (part of the unified **[Owlet NPU](https://github.com/xiaoyaopeng/owlet-npu)** monorepo). Active development continues there.
+
 [中文版](README_CN.md)
 
 Python toolchain for converting, quantizing, and packing neural network models for the Open-NPU accelerator.
