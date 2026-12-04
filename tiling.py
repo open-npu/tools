@@ -330,7 +330,7 @@ def compute_tiling(op_type, in_h, in_w, in_c, out_h, out_w, out_c,
     untiled_add_ok = (op_type != 'add') or ((out_h * out_w * out_c) <= 65535)
 
     # 1. Check if any 3-way (IFM, OFM, WGT) split lets the whole tensor coexist untiled.
-    if allow_untiled and (op_type == 'conv' or out_c <= param_max_ch) and untiled_add_ok:
+    if allow_untiled and (op_type in ('conv', 'dw') or out_c <= param_max_ch) and untiled_add_ok:
         best_untiled = None
         best_untiled_cost = None
         for wb_code in wgt_cands:

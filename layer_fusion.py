@@ -841,8 +841,15 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
             return False
         p_op = int(_lf_get(prod, 'op_type', -1))
         c_op = int(_lf_get(cons, 'op_type', -1))
-        if p_op not in (0, 1, 2, 3, 5) or c_op not in (0, 1, 2, 3, 5):
+        if p_op not in (0, 1, 2, 3, 4, 5) or c_op not in (0, 1, 2, 3, 4, 5):
             return False
+        if c_op == 4:
+            c_res = int(_lf_get(cons, 'residual_src', -1))
+            c_elems = (int(_lf_get(cons, 'out_h', 0))
+                       * int(_lf_get(cons, 'out_w', 0))
+                       * int(_lf_get(cons, 'out_c', 0)))
+            if not (0 <= c_res < k) or c_elems > 65535:
+                return False
         c_src = int(_lf_get(cons, 'input_src', -1))
         if c_src not in (-1, k):
             return False
@@ -855,6 +862,15 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
         shape_match = ((p_oh, p_ow, p_oc) == (c_ih, c_iw, c_ic)
                        or (c_op == 2 and c_ih == 1 and c_iw == 1 and p_oh * p_ow * p_oc == c_ic))
         return shape_match
+
+    def _row_grp_ch(kd_elems: int, eb: int, wcap_bytes: int) -> int:
+        max_ch = 32 if eb == 2 else 64
+        g_ch = max_ch
+        while g_ch > 0:
+            if g_ch * kd_elems * eb <= wcap_bytes and (g_ch * eb) % 4 == 0:
+                return g_ch
+            g_ch >>= 1
+        return 0
 
     def _layer_min_wgt_banks(lyr) -> int:
         g = getattr(profile, 'pool_bank_size', 16384)
@@ -877,6 +893,22 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
             return 1
         if raw_w <= def_w * g:
             return max(1, (raw_w + g - 1) // g)
+        if op == 0 and cur_wb in (0, def_w):
+            kd_el = int(_lf_get(lyr, 'kernel_h', 1)) * int(_lf_get(lyr, 'kernel_w', 1)) * int(_lf_get(lyr, 'in_c'))
+            oh_ow = int(_lf_get(lyr, 'out_h', 1)) * int(_lf_get(lyr, 'out_w', 1))
+            lanes_goal = 32 if eb == 2 else 64
+            def_full = _row_grp_ch(kd_el, eb, def_w * g)
+            def_half = _row_grp_ch(kd_el, eb, (def_w * g) // 2)
+            def_eff = def_half if (0 < def_half < int(_lf_get(lyr, 'out_c')) and oh_ow * def_half >= lanes_goal) else def_full
+            if def_eff > 0:
+                for cand_w in range(2, def_w):
+                    c_full = _row_grp_ch(kd_el, eb, cand_w * g)
+                    c_half = _row_grp_ch(kd_el, eb, (cand_w * g) // 2)
+                    c_eff = c_half if (0 < c_half < int(_lf_get(lyr, 'out_c')) and oh_ow * c_half >= lanes_goal) else c_full
+                    def_pp = (def_eff * kd_el * eb <= (def_w * g) // 2)
+                    c_pp = (c_eff * kd_el * eb <= (cand_w * g) // 2)
+                    if c_eff == def_eff and (c_pp or not def_pp):
+                        return cand_w
         return max(def_w, cur_wb if cur_wb > 0 else def_w)
 
     def _pick_chain_split(start_i: int, end_i: int):
@@ -888,8 +920,11 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
         req_wb = 1
         for k in range(start_i, end_i + 1):
             lyr = layers[k]
+            op_k = int(_lf_get(lyr, 'op_type', -1))
             eb = 2 if int(_lf_get(lyr, 'data_type', 0)) else 1
-            in_b = int(_lf_get(lyr, 'in_h')) * int(_lf_get(lyr, 'in_w')) * int(_lf_get(lyr, 'in_c')) * eb
+            raw_in_b = int(_lf_get(lyr, 'in_h')) * int(_lf_get(lyr, 'in_w')) * int(_lf_get(lyr, 'in_c')) * eb
+            aligned_in_b = ((raw_in_b + 3) // 4) * 4
+            in_b = (2 * aligned_in_b) if op_k == 4 else raw_in_b
             out_b = int(_lf_get(lyr, 'out_h')) * int(_lf_get(lyr, 'out_w')) * int(_lf_get(lyr, 'out_c')) * eb
             req_wb = max(req_wb, _layer_min_wgt_banks(lyr))
             if _is_slice_stream_layer(lyr):
